@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, time
 
+from app.nlu.commands import priority_in, status_change_in
 from app.nlu.dates import Resolution
+from app.nlu.intents import Intent
 from app.nlu.proposals import ActionProposal, Issue, finalize
+from app.services.matching import best_matches
 
 _CANCEL = re.compile(r"^\s*(?:cancel|never\s*mind|forget\s+it|stop|no\s+thanks?)\b", re.I)
 _ORDINALS = {"first": 0, "1st": 0, "former": 0, "second": 1, "2nd": 1, "latter": 1, "third": 2, "3rd": 2}
@@ -26,11 +29,27 @@ def looks_like_answer(message: str) -> bool:
     return 0 < len(message.split()) <= MAX_ANSWER_WORDS
 
 
+_YES = re.compile(r"^\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|confirm(?:ed)?|do\s+it|go\s+ahead|please\s+do|delete\s+it)\b", re.I)
+_NO = re.compile(r"^\s*(?:no|nope|nah|don'?t|do\s+not|keep\s+it)\b", re.I)
+_NUMBER = re.compile(r"^\s*(?:#|no\.?\s*|number\s+|option\s+)?(\d{1,2})\s*[.)]?\s*$", re.I)
+
+
+def is_yes(message: str) -> bool:
+    return bool(_YES.match(message))
+
+
+def is_no(message: str) -> bool:
+    return bool(_NO.match(message))
+
+
 def is_cancel(message: str) -> bool:
     return bool(_CANCEL.match(message))
 
 
 def _choice(message: str) -> int | None:
+    n = _NUMBER.match(message)
+    if n:
+        return int(n.group(1)) - 1
     m = _CHOICE.search(message)
     return _ORDINALS[m.group(1).lower()] if m else None
 
@@ -62,6 +81,9 @@ def apply_followup(p: ActionProposal, message: str, res: Resolution, now: dateti
     # Picking one of the offered options.
     remaining = []
     for a in p.ambiguities:
+        if a.field == "target_id":  # handled below, by record choice
+            remaining.append(a)
+            continue
         pick: str | None = None
         if a.options and idx is not None and idx < len(a.options):
             pick = a.options[idx]
@@ -76,6 +98,28 @@ def apply_followup(p: ActionProposal, message: str, res: Resolution, now: dateti
         else:
             p.due_time = time.fromisoformat(pick)
     p.ambiguities = remaining
+
+    # Choosing which record was meant ("the second", "2", or words from its title).
+    if p.target_id is None and p.target_options:
+        chosen = None
+        if idx is not None and 0 <= idx < len(p.target_options):
+            chosen = p.target_options[idx]
+        else:
+            named = best_matches(message, p.target_options, lambda o: o.label)
+            if len(named) == 1:
+                chosen = named[0]
+        if chosen is not None:
+            p.target_id, p.target_options, changed = chosen.id, [chosen], True  # keep its label
+            p.ambiguities = [a for a in p.ambiguities if a.field != "target_id"]
+
+    # Changes supplied as an answer to "what would you like to change?"
+    if p.intent in (Intent.UPDATE_TASK, Intent.CREATE_TASK):
+        prio = priority_in(message)
+        if prio is not None:
+            p.priority, changed = prio, True
+        st = status_change_in(message)
+        if st is not None and p.intent == Intent.UPDATE_TASK:
+            p.new_status, changed = st, True
 
     # New problems in the answer (e.g. an invalid date) replace old ones for that field.
     if res.date_errors or res.time_errors:

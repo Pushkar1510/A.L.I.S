@@ -1,6 +1,6 @@
 """POST /api/chat"""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
@@ -22,6 +22,8 @@ router = APIRouter(prefix="/api", tags=["chat"])
 class ChatRequest(BaseModel):
     message: str = Field(..., max_length=get_settings().max_message_length)
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    # Optional client idempotency key: resubmitting the same request returns the first reply.
+    request_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
 
     @field_validator("message")
     @classmethod
@@ -39,6 +41,9 @@ class ChatResponse(BaseModel):
     conversation_id: str
     intent: Intent
     proposal: ActionProposal | None = None
+    data: dict[str, Any] | None = None  # e.g. the task/reminder list or record the reply describes
+    operation_id: int | None = None  # set when the reply describes a committed change (undoable)
+    duplicate: bool = False
 
 
 def get_assistant(request: Request) -> Assistant:
@@ -48,7 +53,7 @@ def get_assistant(request: Request) -> Assistant:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(body: ChatRequest, assistant: Annotated[Assistant, Depends(get_assistant)]) -> ChatResponse:
     try:
-        result = await assistant.handle(body.message, body.conversation_id)
+        result = await assistant.handle(body.message, body.conversation_id, body.request_id)
     except LLMTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except (LLMModelNotFoundError, LLMUnavailableError) as exc:
@@ -61,4 +66,7 @@ async def chat(body: ChatRequest, assistant: Annotated[Assistant, Depends(get_as
         conversation_id=result.conversation_id,
         intent=result.intent,
         proposal=result.proposal,
+        data=result.data,
+        operation_id=result.operation_id,
+        duplicate=result.meta.get("duplicate", False),
     )

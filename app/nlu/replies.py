@@ -11,6 +11,17 @@ from datetime import date, time
 from app.nlu.intents import Intent
 from app.nlu.proposals import ActionProposal
 
+_ACTION_WORDS = {
+    Intent.CREATE_TASK: "adding the task",
+    Intent.CREATE_REMINDER: "saving the reminder",
+    Intent.UPDATE_TASK: "updating",
+    Intent.COMPLETE_TASK: "completing",
+    Intent.CANCEL_TASK: "cancelling",
+    Intent.DELETE_TASK: "deleting",
+    Intent.UPDATE_REMINDER: "updating the reminder",
+    Intent.CANCEL_REMINDER: "cancelling the reminder",
+}
+
 _NOUN = {
     Intent.CREATE_REMINDER: "reminder",
     Intent.CREATE_CALENDAR_EVENT: "event",
@@ -51,11 +62,23 @@ def render(p: ActionProposal, today: date) -> str:
 
     if p.ambiguities:
         a = p.ambiguities[0]
+        if a.field == "target_id":
+            listed = "; ".join(f"{i}. {o.label}" for i, o in enumerate(p.target_options, 1))
+            return f"{a.question} {listed}? (Reply with the number.)"
         if a.options:
             opts = [_option(a.field, o, today) for o in a.options]
             joined = ", ".join(opts[:-1]) + f" or {opts[-1]}" if len(opts) > 1 else opts[0]
             return f"{a.question} {joined}?"
         return a.question
+
+    if p.awaiting_confirmation:
+        what = p.target_options[0].label if p.target_options else title
+        if p.intent == Intent.DELETE_TASK:
+            return f"Delete the task {what}? Reply yes or no."
+        return f"That message is long, so I'll check first: should I go ahead with {_ACTION_WORDS.get(p.intent, 'this')} {what}? Reply yes or no."
+
+    if "changes" in p.missing_fields:
+        return f"What would you like to change about {p.target_ref and f'“{p.target_ref}”' or 'it'}? (Due date, time, priority or name.)"
 
     if "title" in p.missing_fields:
         if p.intent == Intent.CREATE_REMINDER:
@@ -89,3 +112,42 @@ def render(p: ActionProposal, today: date) -> str:
     # Task
     due = f", due {when_date}" + (f" at {when_time}" if when_time else "") if when_date else ""
     return f"Here's the task I'd propose: {title}{due}. I haven't saved it. Task storage isn't connected yet."
+
+
+# ------------------------------------------------------------------ results of executed operations
+# These describe what the database actually committed. They never say a reminder was
+# delivered, shown or triggered: delivery does not exist yet.
+
+NOT_DELIVERED = "I'll keep it on file, but I can't send notifications yet, so check your reminders list."
+UNDO_HINT = "Say “undo” to reverse that."
+
+
+def task_line(t, today: date) -> str:
+    due = ""
+    if t.due_date:
+        due = f", due {fmt_date(t.due_date, today)}" + (f" at {fmt_time(t.due_time)}" if t.due_time else "")
+        if t.due_date < today and t.status in ("pending", "in_progress"):
+            due += " (overdue)"
+    prio = f" [{t.priority}]" if t.priority != "normal" else ""
+    status = f" ({t.status.replace('_', ' ')})" if t.status not in ("pending",) else ""
+    return f"“{t.title}”{prio}{due}{status}"
+
+
+def reminder_line(r, today: date) -> str:
+    local = r.scheduled_local
+    return f"“{r.title}” on {fmt_date(local.date(), today)} at {fmt_time(local.time())}"
+
+
+def task_list(tasks, today: date, label: str | None) -> str:
+    scope = f" for {label}" if label else ""
+    if not tasks:
+        return f"You have no matching tasks{scope}."
+    lines = "\n".join(f"{i}. {task_line(t, today)}" for i, t in enumerate(tasks, 1))
+    return f"Here are your tasks{scope}:\n{lines}"
+
+
+def reminder_list(reminders, today: date) -> str:
+    if not reminders:
+        return "You have no upcoming reminders."
+    lines = "\n".join(f"{i}. {reminder_line(r, today)}" for i, r in enumerate(reminders, 1))
+    return f"Your upcoming reminders:\n{lines}\n(Stored only: notifications aren't available yet.)"

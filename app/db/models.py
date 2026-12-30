@@ -1,0 +1,220 @@
+"""ORM models.
+
+Conventions:
+- Every instant (created/updated/scheduled/expires) is a UTC `UTCDateTime`.
+- User-facing due dates keep the user's local calendar date/time plus an explicit IANA
+  `timezone`, because "due Friday" is a local-calendar concept, not an instant.
+- `owner_id` is on every top-level record. It is always "local" today (single user); all
+  queries filter on it so multi-user ownership can be added without a schema redesign.
+- Enumerated columns are plain strings guarded by CHECK constraints.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Date,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    Time,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, UTCDateTime, utcnow
+
+DEFAULT_OWNER = "local"
+
+
+class ConversationStatus(StrEnum):
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class MessageRole(StrEnum):
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
+class TaskStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+class TaskPriority(StrEnum):
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+    URGENT = "urgent"
+
+
+class ReminderStatus(StrEnum):
+    PENDING = "pending"
+    TRIGGERED = "triggered"
+    DISMISSED = "dismissed"
+    CANCELLED = "cancelled"
+
+
+class ProposalStatus(StrEnum):
+    PENDING = "pending"
+    CONSUMED = "consumed"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
+
+
+def _check(column: str, enum: type[StrEnum]) -> CheckConstraint:
+    values = ", ".join(f"'{e.value}'" for e in enum)
+    return CheckConstraint(f"{column} IN ({values})", name=f"{column}_valid")
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER, index=True)
+    title: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default=ConversationStatus.ACTIVE)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+    messages: Mapped[list[Message]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="Message.id"
+    )
+    proposals: Mapped[list[PendingProposal]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (_check("status", ConversationStatus),)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    role: Mapped[str] = mapped_column(String(16))
+    content: Mapped[str] = mapped_column(Text)
+    intent: Mapped[str | None] = mapped_column(String(40))
+    meta: Mapped[dict[str, Any] | None] = mapped_column("metadata", JSON)
+    # Client-supplied idempotency key (user messages only): a resubmitted request is not re-processed.
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        _check("role", MessageRole),
+        Index("ix_messages_conversation_created", "conversation_id", "created_at"),
+        UniqueConstraint("conversation_id", "request_id", name="uq_messages_conversation_request"),
+    )
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default=TaskStatus.PENDING)
+    priority: Mapped[str] = mapped_column(String(16), default=TaskPriority.NORMAL)
+    # Local due date/time in `timezone`; due_at is the same moment in UTC (only if a time is set).
+    due_date: Mapped[date | None] = mapped_column(Date)
+    due_time: Mapped[time | None] = mapped_column(Time)
+    due_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    timezone: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    reminders: Mapped[list[Reminder]] = relationship(back_populates="task", passive_deletes=True)
+
+    __table_args__ = (
+        _check("status", TaskStatus),
+        _check("priority", TaskPriority),
+        Index("ix_tasks_owner_status", "owner_id", "status"),
+        Index("ix_tasks_owner_due_date", "owner_id", "due_date"),
+        UniqueConstraint("owner_id", "request_id", name="uq_tasks_owner_request"),
+    )
+
+
+class Reminder(Base):
+    __tablename__ = "reminders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text)
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime)  # the instant, in UTC
+    timezone: Mapped[str] = mapped_column(String(64))  # zone the user scheduled it in
+    status: Mapped[str] = mapped_column(String(16), default=ReminderStatus.PENDING)
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+    task: Mapped[Task | None] = relationship(back_populates="reminders")
+
+    __table_args__ = (
+        _check("status", ReminderStatus),
+        Index("ix_reminders_owner_status_scheduled", "owner_id", "status", "scheduled_at"),
+        UniqueConstraint("owner_id", "request_id", name="uq_reminders_owner_request"),
+    )
+
+
+class PendingProposal(Base):
+    """A proposal awaiting the user's clarification. Payload is a validated ActionProposal (data, never code)."""
+
+    __tablename__ = "pending_proposals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    intent: Mapped[str] = mapped_column(String(40))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    missing_fields: Mapped[list[str]] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(16), default=ProposalStatus.PENDING)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="proposals")
+
+    __table_args__ = (
+        _check("status", ProposalStatus),
+        Index("ix_pending_proposals_conversation_status", "conversation_id", "status"),
+    )
+
+
+class Operation(Base):
+    """Audit/undo log: one row per change to a task or reminder, with before/after snapshots."""
+
+    __tablename__ = "operations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    conversation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), index=True
+    )
+    entity_type: Mapped[str] = mapped_column(String(16))  # task | reminder
+    entity_id: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))  # create | update | complete | cancel | delete
+    before: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    after: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    undone_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    __table_args__ = (
+        CheckConstraint("entity_type IN ('task', 'reminder')", name="entity_type_valid"),
+        CheckConstraint("action IN ('create', 'update', 'complete', 'cancel', 'delete')", name="action_valid"),
+        Index("ix_operations_owner_created", "owner_id", "created_at"),
+    )

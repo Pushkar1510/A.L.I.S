@@ -79,6 +79,11 @@ class Resolution:
     from_offset: bool = False
     notes: list[str] = field(default_factory=list)
     found: bool = False  # any date or time expression present
+    # "one day before" with nothing in the message to count from (e.g. "before my project
+    # deadline"): the caller may anchor it to a stored record's due date.
+    unanchored_offset: timedelta | None = None
+    unanchored_in_days: bool = False
+    unanchored_time: time | None = None
 
 
 # ---------------------------------------------------------------- internals
@@ -432,6 +437,10 @@ def _apply_target(d: _Date, res: Resolution, local_tz: tzinfo) -> _Time | None:
         a = d.anchor
         if a is None:
             res.date_errors.append(f"I couldn't tell what “{d.text}” is relative to.")
+            res.unanchored_offset, res.unanchored_in_days = d.offset, d.offset_in_days
+            if d.time and d.time.value:
+                res.unanchored_time = d.time.value
+                d.time.used = True
             return None
         if a.error:
             res.date_errors.append(a.error)

@@ -1,10 +1,14 @@
 """Application configuration, loaded from environment variables (prefix ALIS_) or a .env file."""
 
 from functools import lru_cache
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -41,8 +45,14 @@ class Settings(BaseSettings):
             raise ValueError(f"Unknown timezone: {v}") from exc
         return v
 
-    # Reserved for later phases (persistent memory).
-    database_path: str = "data/alis.db"
+    # Persistence. Default: SQLite file in <project>/data (git-ignored).
+    database_url: str = f"sqlite:///{PROJECT_ROOT / 'data' / 'alis.db'}"
+    database_echo: bool = False
+    # Messages from the conversation included as context for ordinary chat.
+    chat_history_messages: int = Field(default=10, ge=0, le=50)
+    # Messages longer than this cannot change tasks/reminders without explicit confirmation
+    # (pasted emails/documents are untrusted and must not trigger database operations).
+    max_direct_action_chars: int = Field(default=400, gt=0)
 
 
 @lru_cache

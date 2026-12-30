@@ -1,8 +1,8 @@
 """Structured action proposals and their validation.
 
-A proposal is only ever a *proposal*: nothing in this phase creates, sends or schedules
-anything. Python, not the model, decides which fields are missing and whether the
-proposal is complete.
+Python, not the model, decides which fields are missing and whether the proposal is
+complete. Only the application services execute a complete proposal (local tasks and
+reminders); email and calendar proposals are never executed.
 """
 
 from __future__ import annotations
@@ -13,26 +13,45 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_serializer, field_validator
 
+from app.db.models import TaskPriority, TaskStatus
 from app.nlu.dates import Resolution
 from app.nlu.intents import Intent
 
-Status = Literal["proposed", "awaiting_clarification", "unsupported"]
+Status = Literal["proposed", "awaiting_clarification", "unsupported", "executed", "cancelled", "failed"]
 
 REQUIRED_FIELDS: dict[Intent, list[str]] = {
     Intent.CREATE_REMINDER: ["title", "due_date", "due_time"],
     Intent.CREATE_CALENDAR_EVENT: ["title", "due_date", "due_time"],
     Intent.CREATE_TASK: ["title"],
+    Intent.GET_TASK: ["target_id"],
+    Intent.COMPLETE_TASK: ["target_id"],
+    Intent.CANCEL_TASK: ["target_id"],
+    Intent.DELETE_TASK: ["target_id"],
+    Intent.UPDATE_TASK: ["target_id", "changes"],
+    Intent.CANCEL_REMINDER: ["target_id"],
+    Intent.UPDATE_REMINDER: ["target_id", "changes"],
 }
+
+# Intents that refer to an existing record rather than creating one.
+TARGETED_INTENTS = {
+    Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK, Intent.UPDATE_TASK,
+    Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER,
+}  # fmt: skip
+
+
+class TargetOption(BaseModel):
+    id: int
+    label: str
 
 
 class Ambiguity(BaseModel):
-    field: Literal["due_date", "due_time"]
+    field: Literal["due_date", "due_time", "target_id"]
     question: str
-    options: list[str] = Field(default_factory=list)  # ISO dates or HH:MM
+    options: list[str] = Field(default_factory=list)  # ISO dates, HH:MM, or record ids
 
 
 class Issue(BaseModel):
-    field: Literal["due_date", "due_time", "title"]
+    field: Literal["due_date", "due_time", "title", "target_id"]
     message: str
     code: Literal["invalid", "past", "dst_gap"] = "invalid"
 
@@ -50,7 +69,23 @@ class ActionProposal(BaseModel):
     derived_from_date: date | None = None  # e.g. the deadline a reminder was computed from
     derived_from_time: time | None = None
     notes: list[str] = Field(default_factory=list)
-    requires_confirmation: bool = True  # always: nothing is executed without explicit approval
+    requires_confirmation: bool = True  # email/calendar: always; local tasks/reminders: see awaiting_confirmation
+    # Phase 4: task/reminder management
+    priority: TaskPriority | None = None
+    description: str | None = Field(default=None, max_length=4000)
+    new_title: str | None = Field(default=None, max_length=200)
+    new_status: TaskStatus | None = None
+    task_id: int | None = None  # reminder linked to this task
+    target_kind: Literal["task", "reminder"] | None = None
+    target_ref: str | None = Field(default=None, max_length=200)  # the user's words for the target
+    target_id: int | None = None
+    target_options: list[TargetOption] = Field(default_factory=list)
+    awaiting_confirmation: bool = False  # e.g. delete: waits for an explicit "yes"
+
+    def has_changes(self) -> bool:
+        return any(
+            v is not None for v in (self.due_date, self.due_time, self.priority, self.new_title, self.new_status)
+        )
 
     @field_validator("title")
     @classmethod
@@ -114,8 +149,13 @@ def finalize(p: ActionProposal, now: datetime) -> ActionProposal:
         p.issues.append(Issue(field="due_time", code="past", message="That time has already passed today."))
 
     pending = {a.field for a in p.ambiguities} | {i.field for i in p.issues}
-    p.missing_fields = [f for f in REQUIRED_FIELDS[p.intent] if getattr(p, f) is None and f not in pending]
-    p.status = "awaiting_clarification" if (p.missing_fields or p.ambiguities or p.issues) else "proposed"
+    p.missing_fields = [
+        f
+        for f in REQUIRED_FIELDS[p.intent]
+        if f not in pending and ((not p.has_changes()) if f == "changes" else getattr(p, f) is None)
+    ]
+    waiting = p.missing_fields or p.ambiguities or p.issues or p.awaiting_confirmation
+    p.status = "awaiting_clarification" if waiting else "proposed"
     return p
 
 

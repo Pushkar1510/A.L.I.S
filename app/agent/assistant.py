@@ -3,12 +3,16 @@
     message
       -> date/time resolution      (deterministic Python, app clock + timezone)
       -> intent classification     (keyword rules first, model second)
-      -> structured extraction     (model: title only, schema-validated)
-      -> validation / proposal     (Python decides what is missing or invalid)
+      -> structured extraction     (model: intent, title, target words; schema-validated)
+      -> validation / proposal     (Python decides what is missing, ambiguous or invalid)
       -> clarification handling    (follow-up answers fill a pending proposal)
+      -> execution                 (Phase 4: application services, local tasks/reminders only)
       -> response generation       (templates for actions, model only for conversation and drafts)
 
-Nothing here executes an action. Proposals always require explicit approval in a later phase.
+Without `services` the assistant behaves exactly as in Phase 2: proposals only, nothing stored.
+With `services`, a complete, validated task/reminder proposal is executed by the task and
+reminder services (never by the model) and every change is recorded for undo. Email and
+calendar intents remain proposals only.
 """
 
 from __future__ import annotations
@@ -16,24 +20,57 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from pydantic import ValidationError
 
 from app.agent.conversation import Conversation
 from app.agent.llm import LLMClient
 from app.agent.response import SAFE_NO_ACTION_REPLY, claims_unconfirmed_action, clean_reply
 from app.agent.state import PendingStore
 from app.core.clock import Clock
-from app.nlu.clarification import apply_followup, is_cancel, looks_like_answer
-from app.nlu.dates import resolve
+from app.db.models import MessageRole
+from app.nlu import replies as R
+from app.nlu.clarification import apply_followup, is_cancel, is_no, is_yes, looks_like_answer
+from app.nlu.commands import (
+    description_in,
+    fallback_title,
+    list_filter,
+    priority_in,
+    rename_in,
+    status_change_in,
+    target_reference,
+)
+from app.nlu.dates import Resolution, resolve
 from app.nlu.extraction import extract
-from app.nlu.intents import Intent, decide_intent, rule_intent
-from app.nlu.proposals import ActionProposal, build_proposal
+from app.nlu.intents import MUTATING_INTENTS, Intent, decide_intent, rule_intent
+from app.nlu.proposals import (
+    TARGETED_INTENTS,
+    ActionProposal,
+    Ambiguity,
+    Issue,
+    TargetOption,
+    build_proposal,
+    finalize,
+)
 from app.nlu.replies import fmt_date, render
+from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
+from app.services.matching import is_full_match
+from app.services.schemas import ReminderCreate, ReminderUpdate, TaskCreate, TaskFilter, TaskUpdate
+from app.services.tasks import ACTIVE
 
 logger = logging.getLogger(__name__)
 
 _ACTION_INTENTS = {Intent.CREATE_REMINDER, Intent.CREATE_TASK, Intent.CREATE_CALENDAR_EVENT}
+_EXECUTABLE = {
+    Intent.CREATE_TASK, Intent.CREATE_REMINDER, Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK,
+    Intent.DELETE_TASK, Intent.UPDATE_TASK, Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER,
+}  # fmt: skip
+_TASK_TARGETS = {Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK, Intent.UPDATE_TASK}
 _EMAIL_CONTENT_MIN_CHARS = 200
+_MAX_OPTIONS = 10
 
 
 @dataclass
@@ -42,17 +79,30 @@ class AssistantReply:
     intent: Intent
     conversation_id: str
     proposal: ActionProposal | None = None
+    data: dict[str, Any] | None = None
+    operation_id: int | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 class Assistant:
-    def __init__(self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None) -> None:
+    def __init__(
+        self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None,
+        services=None, history_messages: int = 10, max_direct_action_chars: int = 400,
+    ) -> None:  # fmt: skip
         self.llm = llm
         self.clock = clock
         self.timezone = timezone
-        self.store = store or PendingStore()
+        self.services = services
+        self.store = store or (services.pending if services else PendingStore())
+        self.history_messages = history_messages
+        self.max_direct_action_chars = max_direct_action_chars
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
-    async def handle(self, message: str, conversation_id: str | None = None) -> AssistantReply:
+    # ------------------------------------------------------------------ entry point
+
+    async def handle(
+        self, message: str, conversation_id: str | None = None, request_id: str | None = None
+    ) -> AssistantReply:
         cid = conversation_id or uuid.uuid4().hex
         # Requests within one conversation are processed one at a time, in arrival order,
         # so a follow-up can never interleave with the request that created its proposal.
@@ -60,7 +110,9 @@ class Assistant:
         self._locks[cid] = (lock, users + 1)
         try:
             async with lock:
-                return await self._handle(message, cid)
+                if self.services is None:
+                    return await self._handle(message, cid, [])
+                return await self._handle_persisted(message, cid, request_id)
         finally:
             lock, users = self._locks[cid]
             if users <= 1:
@@ -68,12 +120,45 @@ class Assistant:
             else:
                 self._locks[cid] = (lock, users - 1)
 
-    async def _handle(self, message: str, cid: str) -> AssistantReply:
+    async def _handle_persisted(self, message: str, cid: str, request_id: str | None) -> AssistantReply:
+        convs = self.services.conversations
+        seen = False
+        if request_id:
+            seen, previous = convs.reply_for_request(cid, request_id)
+            if previous is not None:  # duplicate submission: replay, never re-execute
+                return AssistantReply(
+                    previous.content, Intent(previous.intent or Intent.GENERAL), cid,
+                    data=(previous.meta or {}).get("data"), operation_id=(previous.meta or {}).get("operation_id"),
+                    meta={"duplicate": True},
+                )  # fmt: skip
+        history = convs.history(cid, self.history_messages)
+        if not seen:
+            convs.add_message(cid, MessageRole.USER, message, request_id=request_id)
+        result = await self._handle(message, cid, history)
+        convs.add_message(
+            cid, MessageRole.ASSISTANT, result.reply, intent=result.intent.value,
+            meta={"operation_id": result.operation_id, "data": result.data,
+                  "proposal_status": result.proposal.status if result.proposal else None},
+        )  # fmt: skip
+        return result
+
+    # ------------------------------------------------------------------ pipeline
+
+    async def _handle(self, message: str, cid: str, history) -> AssistantReply:
         now = self.clock()
         res = resolve(message, now)
         rule = rule_intent(message)
 
         pending = self.store.get(cid, now)
+        if (
+            pending is not None
+            and rule == pending.intent
+            and rule in (Intent.UPDATE_TASK, Intent.UPDATE_REMINDER)
+            and "changes" in pending.missing_fields
+        ):
+            # "make it high priority" answering "what would you like to change?" also matches
+            # the update rule; it is an answer, not a new request.
+            rule = None
         if pending is not None:
             # A pending proposal is only valid for the very next message. Whatever happens
             # below, it is consumed now; it is re-stored only if it still needs an answer.
@@ -82,25 +167,39 @@ class Assistant:
                 return AssistantReply("No problem, I've dropped that. Nothing was created.", pending.intent, cid)
             if rule is None and pending.intent == Intent.SUMMARIZE_EMAIL:
                 return await self._summarize(cid, message, pending.title)
+            if rule is None and pending.awaiting_confirmation and self.services is not None:
+                if is_yes(message):
+                    pending.awaiting_confirmation = False
+                    return self._dispatch(cid, finalize(pending, now), now)
+                if is_no(message):
+                    return AssistantReply("Okay, I've left it as it is. Nothing was changed.", pending.intent, cid)
             if rule is None and looks_like_answer(message):
                 updated = apply_followup(pending, message, res, now)
                 if updated is not None:
-                    return self._proposal_reply(cid, updated, now)
+                    if self.services is not None:
+                        updated = self._after_followup(updated, now)
+                    return self._dispatch(cid, updated, now)
             logger.info("Discarded pending %s proposal: next message was not an answer.", pending.intent)
             pending = None
 
         # Plain conversation needs no extraction call (saves a model round-trip on slow hardware).
         if rule is None and not res.found:
-            return await self._converse(cid, message)
+            return await self._converse(cid, message, history)
 
         extraction = await extract(self.llm, message)
         intent = decide_intent(rule, extraction.intent if extraction else None)
         if extraction and rule and extraction.intent != rule:
             logger.info("Intent rule overrode model: model=%s rule=%s", extraction.intent, rule)
         title = extraction.title if extraction else None
+        model_target = extraction.target if extraction else None
+
+        if self.services is not None:
+            handled = self._handle_managed(cid, intent, message, res, title, model_target, now)
+            if handled is not None:
+                return handled
 
         if intent in _ACTION_INTENTS:
-            return self._proposal_reply(cid, build_proposal(intent, title, res, self.timezone, now), now)
+            return self._dispatch(cid, build_proposal(intent, title, res, self.timezone, now), now)
         if intent == Intent.QUERY_CALENDAR:
             when = f" for {fmt_date(res.date, now.date())}" if res.date else ""
             proposal = ActionProposal(intent=intent, due_date=res.date, timezone=self.timezone, status="unsupported")
@@ -116,19 +215,288 @@ class Assistant:
             )
             self.store.set(cid, proposal, now)
             return AssistantReply("Paste the email here and I'll summarise it.", intent, cid, proposal)
-        return await self._converse(cid, message)
+        if intent in MUTATING_INTENTS or intent in (Intent.LIST_TASKS, Intent.LIST_REMINDERS, Intent.GET_TASK):
+            return AssistantReply("Task and reminder storage isn't available right now.", intent, cid)
+        return await self._converse(cid, message, history)
 
-    # ------------------------------------------------------------------ helpers
+    # ------------------------------------------------------------------ Phase 4: managed intents
 
-    def _proposal_reply(self, cid: str, proposal: ActionProposal, now) -> AssistantReply:
+    def _handle_managed(
+        self, cid: str, intent: Intent, message: str, res: Resolution, title: str | None,
+        model_target: str | None, now: datetime,
+    ) -> AssistantReply | None:  # fmt: skip
+        today = now.date()
+        S = self.services
+
+        if intent == Intent.LIST_TASKS:
+            f = list_filter(message, today)
+            tasks = S.tasks.list(TaskFilter(
+                status=f.statuses, priority=f.priorities, due_from=f.due_from, due_to=f.due_to,
+                include_undated=f.include_undated,
+            ))  # fmt: skip
+            return AssistantReply(R.task_list(tasks, today, f.label), intent, cid,
+                                  data={"tasks": [t.model_dump(mode="json") for t in tasks]})  # fmt: skip
+        if intent == Intent.LIST_REMINDERS:
+            rems = S.reminders.list(upcoming_only=True)
+            return AssistantReply(R.reminder_list(rems, today), intent, cid,
+                                  data={"reminders": [r.model_dump(mode="json") for r in rems]})  # fmt: skip
+        if intent == Intent.UNDO:
+            return self._undo(cid)
+
+        if intent == Intent.CREATE_TASK:
+            p = build_proposal(intent, title or fallback_title(message), res, self.timezone, now)
+            p.priority = priority_in(message)
+            p.description = description_in(message)
+            return self._dispatch(cid, self._guard(p, message, now), now)
+
+        if intent == Intent.CREATE_REMINDER:
+            p = build_proposal(intent, title or fallback_title(message), res, self.timezone, now)
+            if res.unanchored_offset is not None:
+                p = self._anchor_to_task(p, res, message, model_target, now)
+            return self._dispatch(cid, self._guard(p, message, now), now)
+
+        if intent in TARGETED_INTENTS:
+            p = build_proposal(intent, None, res, self.timezone, now)
+            if intent not in (Intent.UPDATE_TASK, Intent.UPDATE_REMINDER):
+                # Dates in "delete the Friday report task" describe the target, not a change.
+                p.due_date = p.due_time = None
+                p.ambiguities, p.issues = [], []
+            kind = "task" if intent in _TASK_TARGETS else "reminder"
+            p.target_kind = kind
+            p.target_ref = target_reference(message, model_target) or None
+            if intent == Intent.UPDATE_TASK:
+                p.priority = priority_in(message)
+                p.new_status = status_change_in(message)
+                rn = rename_in(message)
+                p.new_title = rn[1] if rn else None
+            p = self._resolve_target(p, now)
+            if p is None:
+                ref = target_reference(message, model_target)
+                noun = "task" if kind == "task" else "reminder"
+                return AssistantReply(f"I couldn't find a {noun} matching “{ref}”.", intent, cid)
+            if intent == Intent.DELETE_TASK and p.target_id is not None:
+                p.awaiting_confirmation = True
+            return self._dispatch(cid, self._guard(finalize(p, now), message, now), now)
+        return None
+
+    def _guard(self, p: ActionProposal, message: str, now: datetime) -> ActionProposal:
+        """Long messages (pasted emails/documents) may not change data without a confirmation."""
+        if p.intent in MUTATING_INTENTS and len(message) > self.max_direct_action_chars:
+            p.awaiting_confirmation = True
+            return finalize(p, now)
+        return p
+
+    def _resolve_target(self, p: ActionProposal, now: datetime) -> ActionProposal | None:
+        """Set target_id, or offer choices. None if nothing matches."""
+        S = self.services
+        if p.target_kind == "task":
+            statuses = ACTIVE if p.intent in (Intent.COMPLETE_TASK, Intent.UPDATE_TASK, Intent.CANCEL_TASK) else None
+            if p.target_ref:
+                found = S.tasks.find(p.target_ref, statuses)
+            else:
+                found = S.tasks.list(TaskFilter(status=list(statuses) if statuses else None, limit=_MAX_OPTIONS))
+            options = [TargetOption(id=t.id, label=R.task_line(t, now.date())) for t in found]
+        else:
+            if p.target_ref:
+                found = S.reminders.find(p.target_ref)
+            else:
+                found = S.reminders.list(upcoming_only=True, limit=_MAX_OPTIONS)
+            options = [TargetOption(id=r.id, label=R.reminder_line(r, now.date())) for r in found]
+
+        if not options:
+            return None
+        titles = {t.id: t.title for t in found}
+        exact = len(options) == 1 and p.target_ref and is_full_match(p.target_ref, titles[options[0].id])
+        if exact:
+            p.target_id, p.target_options = options[0].id, options
+            return p
+        # Several matches, a partial match, or no words given: never guess, ask.
+        p.target_options = options[:_MAX_OPTIONS]
+        noun = "task" if p.target_kind == "task" else "reminder"
+        if len(options) == 1 and p.target_ref:
+            question = f"I couldn't find an exact match for “{p.target_ref}”. Did you mean:"
+        else:
+            question = f"Which {noun} did you mean:" if p.target_ref else f"Which {noun}:"
+        p.ambiguities = [a for a in p.ambiguities if a.field != "target_id"]
+        p.ambiguities.insert(0, Ambiguity(field="target_id", question=question, options=[str(o.id) for o in p.target_options]))
+        return p
+
+    def _anchor_to_task(
+        self, p: ActionProposal, res: Resolution, message: str, model_target: str | None, now: datetime
+    ) -> ActionProposal:
+        """'Remind me one day before my project deadline': count from the stored task's due date."""
+        ref = target_reference(message, model_target)
+        tasks = [t for t in self.services.tasks.find(ref, ACTIVE) if t.due_date] if ref else []
+        if not tasks:
+            p.issues = [Issue(field="due_date", message="I couldn't find a task with a deadline matching that.")]
+            return finalize(p, now)
+        if len(tasks) > 1 or not is_full_match(ref, tasks[0].title):
+            p.target_kind, p.target_ref = "task", ref
+            p.target_options = [TargetOption(id=t.id, label=R.task_line(t, now.date())) for t in tasks[:_MAX_OPTIONS]]
+            p.ambiguities.insert(0, Ambiguity(field="target_id", question="Which deadline did you mean:",
+                                              options=[str(o.id) for o in p.target_options]))  # fmt: skip
+            p.issues = [i for i in p.issues if i.field != "due_date"]
+            p.notes.append(f"offset_minutes:{int(res.unanchored_offset.total_seconds() // 60)}:{int(res.unanchored_in_days)}")
+            return finalize(p, now)
+        return self._apply_anchor(p, tasks[0], res.unanchored_offset, res.unanchored_in_days, res.unanchored_time, now)
+
+    def _apply_anchor(self, p, task, offset: timedelta, in_days: bool, time_given, now) -> ActionProposal:
+        p.issues = [i for i in p.issues if i.field != "due_date"]
+        p.task_id = task.id
+        p.title = p.title or task.title
+        p.derived_from_date, p.derived_from_time = task.due_date, task.due_time
+        if in_days:
+            p.due_date = task.due_date + offset
+            p.due_time = time_given  # never inherited from the deadline
+        elif task.due_at is not None:
+            local = (task.due_at + offset).astimezone(now.tzinfo)
+            p.due_date, p.due_time = local.date(), local.time().replace(tzinfo=None)
+        else:
+            p.due_date = task.due_date
+            p.issues.append(Issue(field="due_time", message=f"“{task.title}” has no due time, so I can't count hours before it."))
+        p.target_options, p.target_id = [], None
+        p.ambiguities = [a for a in p.ambiguities if a.field != "target_id"]
+        return finalize(p, now)
+
+    def _after_followup(self, p: ActionProposal, now: datetime) -> ActionProposal:
+        """Finish work that depended on the user's answer (e.g. which deadline to count from)."""
+        if p.intent == Intent.CREATE_REMINDER and p.target_id is not None:
+            marker = next((n for n in p.notes if n.startswith("offset_minutes:")), None)
+            if marker:
+                _, minutes, in_days = marker.split(":")
+                p.notes.remove(marker)
+                try:
+                    task = self.services.tasks.get(p.target_id)
+                except NotFoundError:
+                    p.issues.append(Issue(field="due_date", message="That task no longer exists."))
+                    return finalize(p, now)
+                return self._apply_anchor(p, task, timedelta(minutes=int(minutes)), in_days == "1", p.due_time, now)
+        if p.intent == Intent.DELETE_TASK and p.target_id is not None and not p.awaiting_confirmation:
+            # A task was just chosen from a list: deleting still needs an explicit yes.
+            p.awaiting_confirmation = True
+            return finalize(p, now)
+        return p
+
+    # ------------------------------------------------------------------ dispatch / execute
+
+    def _dispatch(self, cid: str, proposal: ActionProposal, now) -> AssistantReply:
         if proposal.status == "awaiting_clarification":
             self.store.set(cid, proposal, now)
-        else:
-            self.store.clear(cid)
+            return AssistantReply(render(proposal, now.date()), proposal.intent, cid, proposal)
+        self.store.clear(cid)
+        if self.services is not None and proposal.intent in _EXECUTABLE and proposal.status == "proposed":
+            return self._execute(cid, proposal, now)
         return AssistantReply(render(proposal, now.date()), proposal.intent, cid, proposal)
 
-    async def _converse(self, cid: str, message: str) -> AssistantReply:
+    def _execute(self, cid: str, p: ActionProposal, now: datetime) -> AssistantReply:
+        """Run a complete, validated proposal through the services. StorageError propagates (HTTP 503)."""
+        S, today = self.services, now.date()
+        try:
+            if p.intent == Intent.CREATE_TASK:
+                r = S.tasks.create(TaskCreate(
+                    title=p.title, description=p.description, priority=p.priority or "normal",
+                    due_date=p.due_date, due_time=p.due_time, timezone=p.timezone,
+                ), conversation_id=cid)  # fmt: skip
+                text = f"Added the task {R.task_line(r.task, today)}. {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"task": r.task.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.CREATE_REMINDER:
+                r = S.reminders.create(ReminderCreate(
+                    title=p.title, scheduled_at=datetime.combine(p.due_date, p.due_time), timezone=p.timezone,
+                    task_id=p.task_id,
+                ), conversation_id=cid)  # fmt: skip
+                text = f"Saved a reminder: {R.reminder_line(r.reminder, today)}. {R.NOT_DELIVERED}"
+                return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.GET_TASK:
+                t = S.tasks.get(p.target_id)
+                text = R.task_line(t, today) + (f"\n{t.description}" if t.description else "")
+                return self._done(cid, p, text, {"task": t.model_dump(mode="json")}, None)
+
+            if p.intent in (Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK):
+                op = {Intent.COMPLETE_TASK: S.tasks.complete, Intent.CANCEL_TASK: S.tasks.cancel,
+                      Intent.DELETE_TASK: S.tasks.delete}[p.intent]  # fmt: skip
+                r = op(p.target_id, conversation_id=cid)
+                verb = {Intent.COMPLETE_TASK: "Marked {} as completed.", Intent.CANCEL_TASK: "Cancelled {}.",
+                        Intent.DELETE_TASK: "Deleted {}."}[p.intent]  # fmt: skip
+                text = f"{verb.format(f'“{r.task.title}”')} {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"task": r.task.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.UPDATE_TASK:
+                changes: dict[str, Any] = {}
+                if p.due_date is not None:
+                    changes["due_date"] = p.due_date
+                if p.due_time is not None:
+                    changes["due_time"] = p.due_time
+                if p.priority is not None:
+                    changes["priority"] = p.priority
+                if p.new_title:
+                    changes["title"] = p.new_title
+                if p.new_status is not None:
+                    changes["status"] = p.new_status
+                if "due_time" in changes and "due_date" not in changes and S.tasks.get(p.target_id).due_date is None:
+                    raise InvalidOperationError("That task has no due date yet; give a date as well as the time.")
+                r = S.tasks.update(p.target_id, TaskUpdate(**changes), conversation_id=cid)
+                if r.operation_id is None:
+                    return self._done(cid, p, f"{R.task_line(r.task, today)} already looks like that; nothing changed.", None, None)
+                text = f"Updated: {R.task_line(r.task, today)}. {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"task": r.task.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.CANCEL_REMINDER:
+                r = S.reminders.cancel(p.target_id, conversation_id=cid)
+                text = f"Cancelled the reminder “{r.reminder.title}”. {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.UPDATE_REMINDER:
+                current = S.reminders.get(p.target_id)
+                local = current.scheduled_local
+                if p.due_date is None and p.due_time is None:
+                    raise InvalidOperationError("Tell me the new date or time for the reminder.")
+                new_local = datetime.combine(p.due_date or local.date(), p.due_time or local.time().replace(tzinfo=None))
+                r = S.reminders.update(
+                    p.target_id, ReminderUpdate(scheduled_at=new_local, timezone=current.timezone), conversation_id=cid
+                )
+                text = f"Moved the reminder: {R.reminder_line(r.reminder, today)}. {R.NOT_DELIVERED} {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
+        except (ConflictError, InvalidOperationError, NotFoundError) as exc:
+            p.status = "failed"
+            return AssistantReply(f"{exc} Nothing was changed.", p.intent, cid, p)
+        except ValidationError as exc:
+            p.status = "failed"
+            msg = exc.errors()[0].get("msg", "invalid value")
+            return AssistantReply(f"I couldn't do that: {msg}. Nothing was changed.", p.intent, cid, p)
+        raise AssertionError(f"Unhandled executable intent {p.intent}")  # pragma: no cover
+
+    def _done(self, cid, p: ActionProposal, text: str, data, operation_id) -> AssistantReply:
+        p.status = "executed"
+        p.requires_confirmation = False
+        return AssistantReply(text, p.intent, cid, p, data=data, operation_id=operation_id)
+
+    def _undo(self, cid: str) -> AssistantReply:
+        try:
+            op = self.services.tasks.undo_last(cid)
+        except NotFoundError:
+            return AssistantReply("There's nothing to undo in this conversation.", Intent.UNDO, cid)
+        except ConflictError as exc:
+            return AssistantReply(f"{exc} Nothing was changed.", Intent.UNDO, cid)
+        snap = op.after or op.before or {}
+        name = snap.get("title", f"{op.entity_type} {op.entity_id}")
+        what = {
+            "create": f"removed the {op.entity_type} “{name}” I just added",
+            "delete": f"restored the {op.entity_type} “{name}”",
+            "complete": f"marked “{name}” as not completed again",
+            "cancel": f"reinstated “{name}”",
+            "update": f"reverted the change to “{name}”",
+        }[op.action]
+        return AssistantReply(f"Done: I've {what}.", Intent.UNDO, cid,
+                              data={"undone_operation_id": op.id}, operation_id=op.id)  # fmt: skip
+
+    # ------------------------------------------------------------------ model-backed replies
+
+    async def _converse(self, cid: str, message: str, history=()) -> AssistantReply:
         conversation = Conversation()
+        for m in history:
+            conversation.add(m.role, m.content)
         conversation.add_user(message)
         reply = clean_reply(await self.llm.chat(conversation.to_messages()))
         if claims_unconfirmed_action(reply):
@@ -161,3 +529,4 @@ class Assistant:
             requires_confirmation=False,
         )  # fmt: skip
         return AssistantReply(summary, Intent.SUMMARIZE_EMAIL, cid, proposal)
+
