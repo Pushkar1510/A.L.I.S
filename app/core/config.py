@@ -1,8 +1,9 @@
 """Application configuration, loaded from environment variables (prefix ALIS_) or a .env file."""
 
 from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,21 @@ class Settings(BaseSettings):
     ollama_request_timeout: float = Field(default=120.0, gt=0)
 
     max_message_length: int = Field(default=8000, gt=0)
+
+    # User's timezone (IANA name). All relative dates are resolved in this zone.
+    timezone: str = "Asia/Kolkata"
+
+    # How long a proposal awaiting clarification stays answerable.
+    pending_ttl_minutes: float = Field(default=15, gt=0)
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Unknown timezone: {v}") from exc
+        return v
 
     # Reserved for later phases (persistent memory).
     database_path: str = "data/alis.db"

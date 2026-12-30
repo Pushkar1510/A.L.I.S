@@ -74,3 +74,33 @@ async def test_server_error():
 async def test_invalid_response(resp):
     with pytest.raises(LLMInvalidResponseError):
         await make_client(lambda r: resp).chat(MSGS)
+
+
+async def test_model_without_thinking_support_retries_without_flag():
+    import json
+
+    bodies = []
+
+    def handler(req: httpx.Request):
+        body = json.loads(req.content)
+        bodies.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"some-model" does not support thinking'})
+        return httpx.Response(200, json={"message": {"content": "Hi."}})
+
+    client = make_client(handler)
+    assert await client.chat(MSGS) == "Hi."
+    assert await client.chat(MSGS) == "Hi."
+    assert ["think" in b for b in bodies] == [True, False, False]  # learned after the first refusal
+
+
+async def test_other_400_errors_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(400, json={"error": "invalid format"})
+
+    with pytest.raises(LLMUnavailableError):
+        await make_client(handler).chat(MSGS)
+    assert len(calls) == 1

@@ -31,7 +31,22 @@ def test_success():
     with client_for(llm) as c:
         r = c.post("/api/chat", json={"message": "Hello ALIS"})
     assert r.status_code == 200
-    assert r.json() == {"reply": "Hello. How can I help?", "model": "fake-model", "status": "success"}
+    body = r.json()
+    # Phase 1 contract preserved; Phase 2 adds conversation_id, intent and proposal.
+    assert {k: body[k] for k in ("reply", "model", "status")} == {
+        "reply": "Hello. How can I help?",
+        "model": "fake-model",
+        "status": "success",
+    }
+    assert body["intent"] == "general_conversation"
+    assert body["proposal"] is None
+    assert body["conversation_id"]
+
+
+def test_invalid_conversation_id_rejected():
+    with client_for(FakeLLM()) as c:
+        r = c.post("/api/chat", json={"message": "hi", "conversation_id": "../etc"})
+    assert r.status_code == 422
 
 
 def test_system_prompt_included_in_every_new_conversation():

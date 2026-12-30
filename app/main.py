@@ -1,21 +1,31 @@
 """ALIS FastAPI application."""
 
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.agent.assistant import Assistant
+from app.agent.state import PendingStore
 from app.agent.llm import LLMClient, OllamaClient
 from app.api.routes import chat
+from app.core.clock import Clock, system_clock
 from app.core.config import get_settings
 
 
-def create_app(llm: LLMClient | None = None) -> FastAPI:
+def create_app(llm: LLMClient | None = None, clock: Clock | None = None) -> FastAPI:
     settings = get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.llm = llm or OllamaClient(settings)
+        app.state.assistant = Assistant(
+            llm=app.state.llm,
+            clock=clock or system_clock(settings.timezone),
+            timezone=settings.timezone,
+            store=PendingStore(ttl=timedelta(minutes=settings.pending_ttl_minutes)),
+        )
         yield
         await app.state.llm.aclose()
 
