@@ -86,7 +86,7 @@ class GoogleConnector:
         perms = list(dict.fromkeys(p.strip().lower() for p in (permissions or ["calendar"]) if p and p.strip()))
         unknown = [p for p in perms if p not in PERMISSIONS]
         if unknown or not perms:
-            raise InvalidOperationError(f"Permissions must be from: {', '.join(PERMISSIONS)} (read-only).")
+            raise InvalidOperationError(f"Permissions must be from: {', '.join(PERMISSIONS)}.")
         oauth = self._oauth()  # raises GoogleNotConfigured before any state is created
         existing = None
         try:
@@ -94,6 +94,14 @@ class GoogleConnector:
         except NotFoundError:
             pass
         incremental = bool(existing and existing.status not in (AccountStatus.DISCONNECTED, AccountStatus.REVOKED) and existing.has_credentials)
+        if "gmail_write" in perms:
+            # Drafts/sending are added to a connected account that already reads Gmail: ALIS needs
+            # read access to show drafts and to check the Sent folder after an uncertain send.
+            has_read = "gmail" in perms or bool(incremental and existing and existing.permissions.get("gmail"))
+            if not has_read or not incremental:
+                raise InvalidOperationError(
+                    "Connect the account with read-only Gmail first; drafts and sending are added to it afterwards."
+                )
         if incremental:
             login_hint = login_hint or existing.email  # the same Google account
         scopes = tuple(PERMISSIONS[p] for p in perms)
@@ -162,14 +170,17 @@ class GoogleConnector:
         if permission not in PERMISSIONS:
             raise InvalidOperationError(f"Unknown permission {permission!r}.")
         acc = self.accounts.get(selector)
-        scope = PERMISSIONS[permission]
-        return self.accounts.set_scopes(acc.id, [s for s in acc.scopes if s != scope])
+        drop = {PERMISSIONS[permission]}
+        if permission == "gmail":
+            drop.add(PERMISSIONS["gmail_write"])  # drafts/sending depend on reading Gmail
+        return self.accounts.set_scopes(acc.id, [s for s in acc.scopes if s not in drop])
 
     def require(self, account: AccountOut, permission: str) -> None:
         if not account.permissions.get(permission):
-            what = {"calendar": "Calendar", "gmail": "Gmail"}[permission]
+            what = {"calendar": "read-only Calendar", "gmail": "read-only Gmail",
+                    "gmail_write": "Gmail drafts and approved sending"}[permission]  # fmt: skip
             raise AccountUnavailable(
-                f"{what} access isn't connected for your {account.label} account. Allow read-only {what} access: "
+                f"{what} access isn't connected for your {account.label} account. Allow it: "
                 f"/api/accounts/google/connect?label={account.label}&permissions={permission}",
                 status="permission_missing",
             )

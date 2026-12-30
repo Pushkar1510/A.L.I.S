@@ -2,7 +2,8 @@
 
 Every action ALIS can take has exactly one policy here, fixed in code:
 
-- AUTO       local and reversible (tasks, reminders): runs at once, with undo.
+- AUTO       local and reversible (tasks, reminders): runs at once, with undo. Also creating a
+             Gmail draft (Phase 9.1), which only stores a draft in your own mailbox and sends nothing.
 - CONFIRM    runs only after an explicit approval of the exact payload.
 - READ_ONLY  reads; nothing changes, so no approval.
 - PROHIBITED never runs.
@@ -44,12 +45,15 @@ class ActionType(StrEnum):
     REMINDER_DELETE = "reminder.delete"
     EMAIL_SEND = "email.send"
     EMAIL_REPLY = "email.reply"
+    EMAIL_REPLY_ALL = "email.reply_all"
     EMAIL_FORWARD = "email.forward"
     CALENDAR_CREATE = "calendar.create_event"
     CALENDAR_MODIFY = "calendar.modify_event"
     CALENDAR_CANCEL = "calendar.cancel_event"
     CALENDAR_RESPOND = "calendar.respond_invitation"
     EXTERNAL_DELETE = "external.delete"
+    # external preparation that changes nothing anyone else sees (Phase 9.1)
+    EMAIL_DRAFT = "email.draft"
     # read-only
     TASK_READ = "task.read"
     GMAIL_READ = "gmail.read"
@@ -88,12 +92,15 @@ REGISTRY: dict[ActionType, ActionSpec] = {
     A.REMINDER_DELETE: ActionSpec(T.CONFIRM, "Delete a reminder", False, True),
     A.EMAIL_SEND: ActionSpec(T.CONFIRM, "Send an email", True, False),
     A.EMAIL_REPLY: ActionSpec(T.CONFIRM, "Reply to an email", True, False),
+    A.EMAIL_REPLY_ALL: ActionSpec(T.CONFIRM, "Reply to everyone on an email", True, False),
     A.EMAIL_FORWARD: ActionSpec(T.CONFIRM, "Forward an email", True, False),
     A.CALENDAR_CREATE: ActionSpec(T.CONFIRM, "Create a calendar event", True, False),
     A.CALENDAR_MODIFY: ActionSpec(T.CONFIRM, "Modify a calendar event", True, False),
     A.CALENDAR_CANCEL: ActionSpec(T.CONFIRM, "Cancel a calendar event", True, False),
     A.CALENDAR_RESPOND: ActionSpec(T.CONFIRM, "Accept or decline a calendar invitation", True, False),
     A.EXTERNAL_DELETE: ActionSpec(T.CONFIRM, "Delete external data", True, False),
+    # A draft is only stored in your own Drafts folder: nothing is sent. Policy-checked and audited.
+    A.EMAIL_DRAFT: ActionSpec(T.AUTO, "Create a Gmail draft (nothing is sent)", True, False),
     A.TASK_READ: ActionSpec(T.READ_ONLY, "Read tasks", False, False),
     A.GMAIL_READ: ActionSpec(T.READ_ONLY, "Read Gmail", True, False),
     A.GMAIL_SEARCH: ActionSpec(T.READ_ONLY, "Search emails", True, False),
@@ -143,7 +150,8 @@ class PolicyEngine:
         if self._is_prohibited(a) or spec.policy == Policy.PROHIBITED:
             return Decision(a.value, Policy.PROHIBITED, False, f"“{spec.description}” is prohibited.", spec)
         reasons = {
-            Policy.AUTO: "Local and reversible: runs immediately, with undo.",
+            Policy.AUTO: ("Prepares a draft only; nothing is sent." if spec.external
+                          else "Local and reversible: runs immediately, with undo."),
             Policy.CONFIRM: "Requires your explicit approval of the exact action.",
             Policy.READ_ONLY: "Read-only: nothing is changed.",
         }

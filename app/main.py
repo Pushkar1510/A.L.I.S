@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -16,7 +16,19 @@ from app.agent.llm import LLMClient, OllamaClient
 from app.api.guard import LocalRequestGuard
 import httpx
 
-from app.api.routes import accounts, approvals, calendar, chat, conversations, gmail, operations, reminders, scheduler, tasks
+from app.api.routes import (
+    accounts,
+    approvals,
+    calendar,
+    chat,
+    conversations,
+    gmail,
+    gmail_drafts,
+    operations,
+    reminders,
+    scheduler,
+    tasks,
+)
 from app.core.clock import Clock, system_clock
 from app.core import logging_safety
 from app.core.config import get_settings
@@ -101,6 +113,18 @@ def create_app(
         app.state.google = google
         app.state.calendar = CalendarService(google, app_clock, settings.timezone, settings)
         app.state.gmail = GmailService(google, app_clock, settings.timezone, settings)  # Phase 7: read-only
+        # Phase 9.1: drafts, and (only if enabled) real sending of approved emails.
+        from app.integrations.google.gmail_write import GmailWriteAPI
+        from app.security.policy import ActionType
+        from app.services.gmail_drafts import DraftService
+        from app.services.gmail_send import GmailSendExecutor
+
+        gmail_write = GmailWriteAPI(google_http)
+        app.state.drafts = DraftService(google, gmail_write, services.approvals, settings.gmail_send_enabled)
+        if settings.gmail_send_enabled:
+            services.approvals.install_executor(ActionType.EMAIL_SEND, GmailSendExecutor(
+                google, gmail_write, asyncio.get_running_loop(), timeout=4 * settings.google_http_timeout_seconds + 30,
+                clock=lambda: app_clock().astimezone(UTC)))  # fmt: skip
         sweeper = asyncio.create_task(_sweep_forever(services.approvals, settings.approval_sweep_seconds))
         if run_scheduler:
             sched = ReminderScheduler(
@@ -120,6 +144,7 @@ def create_app(
             notifications_active=_notifications_ready(app.state.scheduler),
             calendar=app.state.calendar,
             gmail=app.state.gmail,
+            drafts=app.state.drafts,
         )
         try:
             yield
@@ -212,6 +237,7 @@ def create_app(
     app.include_router(accounts.router)
     app.include_router(calendar.router)
     app.include_router(gmail.router)
+    app.include_router(gmail_drafts.router)
     app.include_router(approvals.router)
     app.include_router(approvals.page_router)
     return app

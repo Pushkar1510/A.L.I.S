@@ -118,7 +118,7 @@ class Assistant:
     def __init__(
         self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None,
         services=None, history_messages: int = 10, max_direct_action_chars: int = 400,
-        notifications_active: bool | Callable[[], bool] = False, calendar=None, gmail=None,
+        notifications_active: bool | Callable[[], bool] = False, calendar=None, gmail=None, drafts=None,
     ) -> None:  # fmt: skip
         self.llm = llm
         self.clock = clock
@@ -133,6 +133,9 @@ class Assistant:
         self.calendar = calendar
         # Phase 7: read-only Gmail (GmailService) or None. The model never calls it.
         self.gmail = gmail
+        # Phase 9.1: Gmail drafts (DraftService) or None. Chat can create and show drafts and
+        # *prepare* a send approval; it can never approve or send.
+        self.drafts = drafts
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
     @property
@@ -186,8 +189,10 @@ class Assistant:
         if result.meta.get("ephemeral"):
             # Phase 7: replies quoting Gmail content are shown once and never stored, so email
             # text doesn't persist in the database or come back to the model as history.
-            convs.add_message(cid, MessageRole.ASSISTANT, EPHEMERAL_PLACEHOLDER, intent=result.intent.value,
-                              meta={"ephemeral": True, "operation_id": None, "data": None})  # fmt: skip
+            meta = {"ephemeral": True, "operation_id": None, "data": None}
+            if result.meta.get("draft_ref"):  # which draft (account + id) this conversation is about; no content
+                meta["draft_ref"] = result.meta["draft_ref"]
+            convs.add_message(cid, MessageRole.ASSISTANT, EPHEMERAL_PLACEHOLDER, intent=result.intent.value, meta=meta)
             return result
         convs.add_message(
             cid, MessageRole.ASSISTANT, result.reply, intent=result.intent.value,
@@ -241,6 +246,11 @@ class Assistant:
             self._drop_approval(pending)
             pending = None
 
+        # Phase 9.1: the conversation's Gmail draft. Handled in code; the model chooses nothing.
+        if rule == Intent.SHOW_DRAFT:
+            return await self._show_draft(cid)
+        if rule == Intent.SEND_DRAFT:
+            return await self._send_draft(cid)
         # Phase 7: email requests are handled in code, without the model choosing anything.
         if rule == Intent.MODIFY_EMAIL:
             proposal = ActionProposal(intent=rule, timezone=self.timezone, status="unsupported")
@@ -821,13 +831,66 @@ class Assistant:
     async def _draft_email(self, cid: str, message: str, title: str | None) -> AssistantReply:
         conversation = Conversation()
         conversation.add_user(
-            "Draft the email requested below. Return only the draft: a subject line and the body. "
+            "Draft the email requested below. Return only the draft: a first line 'Subject: ...', then the body. "
             "Use placeholders like [Name] for anything not given; do not invent facts or dates.\n\n"
             f"Request: {message}"
         )
         draft = clean_reply(await self.llm.chat(conversation.to_messages()))
         proposal = ActionProposal(intent=Intent.DRAFT_EMAIL, title=title, timezone=self.timezone, status="proposed")
-        return AssistantReply(f"{draft}\n\n(Draft only. Nothing has been sent.)", Intent.DRAFT_EMAIL, cid, proposal)
+        recipients = draft_recipients(message)
+        if self.drafts is None or not any(recipients.values()):
+            hint = "" if self.drafts is None else (
+                "\n\nTo save this as a Gmail draft, tell me the recipient's full email address, e.g. "
+                "“draft an email to ana@example.com about …”. I never guess addresses.")  # fmt: skip
+            return AssistantReply(f"{draft}\n\n(Draft only. Nothing has been sent.){hint}", Intent.DRAFT_EMAIL, cid, proposal)
+        subject, body = split_draft(draft, message)
+        try:
+            view = await self.drafts.create("work", {**recipients, "subject": subject, "body": body}, conversation_id=cid)
+        except (AccountUnavailable, CalendarUnavailable, InvalidOperationError, PermissionDenied, NotFoundError) as exc:
+            return AssistantReply(f"{draft}\n\n(Not saved to Gmail: {exc} Nothing has been sent.)", Intent.DRAFT_EMAIL, cid,
+                                  proposal, meta={"ephemeral": True})  # fmt: skip
+        return AssistantReply(
+            f"{_render_draft(view)}\n\nSaved as a draft in your Gmail Drafts folder. Nothing has been sent. "
+            "Say “send this email” to prepare it for your approval.",
+            Intent.DRAFT_EMAIL, cid, proposal, meta={"ephemeral": True, "draft_ref": {"account": "work", "draft_id": view.draft_id}},
+        )  # fmt: skip
+
+    def _draft_ref(self, cid: str) -> dict | None:
+        if self.services is None:
+            return None
+        return self.services.conversations.latest_meta(cid, "draft_ref")
+
+    async def _show_draft(self, cid: str) -> AssistantReply:
+        ref = self._draft_ref(cid)
+        if self.drafts is None or ref is None:
+            return AssistantReply("There's no Gmail draft in this conversation yet. Ask me to draft an email first.",
+                                  Intent.SHOW_DRAFT, cid)  # fmt: skip
+        try:
+            view = await self.drafts.get(ref["account"], ref["draft_id"])
+        except (AccountUnavailable, CalendarUnavailable, InvalidOperationError) as exc:
+            return AssistantReply(f"I couldn't open the draft: {exc}", Intent.SHOW_DRAFT, cid)
+        return AssistantReply(f"{_render_draft(view)}\n\n{view.note}", Intent.SHOW_DRAFT, cid,
+                              meta={"ephemeral": True, "draft_ref": ref})  # fmt: skip
+
+    async def _send_draft(self, cid: str) -> AssistantReply:
+        """Prepares an approval for the conversation's draft. Never approves or sends: the email goes
+        out only after you approve the exact message on its review page (or through the API)."""
+        ref = self._draft_ref(cid)
+        if self.drafts is None or ref is None:
+            return AssistantReply("There's no Gmail draft in this conversation to send. Ask me to draft one first.",
+                                  Intent.SEND_DRAFT, cid)  # fmt: skip
+        try:
+            a = await self.drafts.propose_send(ref["account"], ref["draft_id"], conversation_id=cid)
+        except (AccountUnavailable, CalendarUnavailable, InvalidOperationError, ConflictError, PermissionDenied) as exc:
+            return AssistantReply(f"I couldn't prepare that for sending: {exc} Nothing has been sent.", Intent.SEND_DRAFT, cid)
+        proposal = ActionProposal(intent=Intent.SEND_DRAFT, timezone=self.timezone, status="proposed", approval_id=a.id)
+        n = len(a.payload["message"]["to"]) + len(a.payload["message"]["cc"]) + len(a.payload["message"]["bcc"])
+        return AssistantReply(
+            f"I've prepared “{a.payload['message']['subject']}” to {n} recipient(s) for your approval. Nothing has been "
+            f"sent. Review the complete message and approve it here: /approvals/{a.id}\n"
+            "I can't approve or send emails from chat, so replying “yes” here won't send it.",
+            Intent.SEND_DRAFT, cid, proposal, data={"approval_id": a.id},
+        )  # fmt: skip
 
     async def _summarize(self, cid: str, content: str, title: str | None) -> AssistantReply:
         safe = content.replace("</email>", "&lt;/email&gt;")
@@ -850,3 +913,44 @@ def _duration(minutes: int) -> str:
     h, m = divmod(minutes, 60)
     parts = ([f"{h} hour" + ("s" if h != 1 else "")] if h else []) + ([f"{m} minute" + ("s" if m != 1 else "")] if m else [])
     return " ".join(parts)
+
+
+_ADDR = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+def draft_recipients(message: str) -> dict[str, list[str]]:
+    """Recipients named explicitly in the request's first line ("to x@y, cc z@w"). Addresses in
+    pasted text below it are ignored, so pasted content can't add recipients; nothing is guessed."""
+    line = message.strip().split("\n", 1)[0][:500]
+    out: dict[str, list[str]] = {"to": [], "cc": [], "bcc": []}
+    for m in _ADDR.finditer(line):
+        before = line[: m.start()].lower()
+        kw = max(((before.rfind(k), k) for k in (" to ", " cc ", " bcc ", "cc:", "bcc:")), key=lambda x: x[0])
+        field = "cc" if kw[1].strip(" :") == "cc" and kw[0] >= 0 else "bcc" if kw[1].strip(" :") == "bcc" and kw[0] >= 0 else "to"
+        addr = m.group(0).rstrip(".").lower()
+        if addr not in out[field]:
+            out[field].append(addr)
+    return out
+
+
+def split_draft(text: str, request: str) -> tuple[str, str]:
+    lines = text.strip().splitlines()
+    subject = ""
+    if lines and re.match(r"^\**\s*subject\s*:", lines[0], re.I):
+        subject = re.sub(r"^\**\s*subject\s*:\s*", "", lines[0], flags=re.I).strip(" *")
+        lines = lines[1:]
+    if not subject:
+        about = re.search(r"\babout\s+([^.?!\n]{1,80})", request, re.I)
+        subject = (about.group(1).strip() if about else "Draft").capitalize()
+    subject = re.sub(r"[\x00-\x1f\x7f]", " ", subject)[:200]
+    return subject, "\n".join(lines).strip()
+
+
+def _render_draft(v) -> str:
+    rows = [f"To: {', '.join(v.to) or '—'}"]
+    if v.cc:
+        rows.append(f"Cc: {', '.join(v.cc)}")
+    if v.bcc:
+        rows.append(f"Bcc: {', '.join(v.bcc)}")
+    rows.append(f"Subject: {v.subject}")
+    return "\n".join(rows) + "\n\n" + (v.body if v.body is not None else "(no plain-text body)")

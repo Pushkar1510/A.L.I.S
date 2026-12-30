@@ -244,3 +244,9 @@ def _unescape(s: str) -> str:
     import html as _html
 
     return _html.unescape(s)
+
+
+def headers_of(raw: dict) -> dict[str, str]:
+    """All top-level headers of a Gmail API message (lower-case names, first value), for building
+    replies from Gmail's own data (Phase 9.2). Held in memory only."""
+    return _headers(raw.get("payload") or {})

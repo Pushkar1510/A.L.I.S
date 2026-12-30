@@ -50,8 +50,10 @@ def test_account_status(client):
     print("account:", acc["email"], acc["status"], acc["timezone"], acc["scopes"], acc["permissions"])
     # Phase 7 may add gmail.readonly; whatever is granted must be read-only, and Calendar must stay.
     assert "https://www.googleapis.com/auth/calendar.readonly" in acc["scopes"]
+    # Phase 9.1 may add gmail.compose (drafts and approved sending), and nothing broader.
     assert set(acc["scopes"]) <= {"https://www.googleapis.com/auth/calendar.readonly",
-                                  "https://www.googleapis.com/auth/gmail.readonly"}  # fmt: skip
+                                  "https://www.googleapis.com/auth/gmail.readonly",
+                                  "https://www.googleapis.com/auth/gmail.compose"}  # fmt: skip
 
 
 @pytest.mark.parametrize("path", ["today", "upcoming", "next", "availability"])

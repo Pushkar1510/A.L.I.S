@@ -67,6 +67,19 @@ class ConversationService:
             ).first()
             return True, reply
 
+    def latest_meta(self, cid: str, key: str, scan: int = 50) -> dict | None:
+        """meta[key] of the most recent assistant message in this conversation that has it."""
+        with self.db.session() as s:
+            conv = s.get(Conversation, cid)
+            if conv is None or conv.owner_id != self.owner:
+                return None
+            q = (select(Message.meta).where(Message.conversation_id == cid, Message.role == MessageRole.ASSISTANT)
+                 .order_by(Message.id.desc()).limit(scan))  # fmt: skip
+            for meta in s.scalars(q):
+                if isinstance(meta, dict) and isinstance(meta.get(key), dict):
+                    return dict(meta[key])
+        return None
+
     def history(self, cid: str, limit: int = 10) -> list[MessageOut]:
         """The most recent `limit` messages, oldest first."""
         if limit <= 0:

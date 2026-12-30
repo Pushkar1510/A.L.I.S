@@ -1,4 +1,7 @@
-"""A fake Google (OAuth with incremental scopes + Calendar v3 + Gmail v1, read endpoints) on httpx.MockTransport. No network, no real credentials.
+"""A fake Google (OAuth with incremental scopes + Calendar v3 + Gmail v1 reads, and Gmail drafts) on httpx.MockTransport. No network, no real credentials.
+
+Phase 9.1: drafts can be created, read, updated and sent (which removes the draft and puts the
+message in SENT, like Gmail). `send_faults` injects failures; nothing ever leaves the process.
 
 It checks what a real server would: PKCE (S256), client credentials, bearer tokens (each
 token belongs to exactly one account), expiry, revoked refresh tokens. It records every
@@ -10,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,7 +23,8 @@ CLIENT_ID = "test-client.apps.googleusercontent.com"
 CLIENT_SECRET = "test-secret-do-not-use"
 READONLY = "https://www.googleapis.com/auth/calendar.readonly"
 GMAIL = "https://www.googleapis.com/auth/gmail.readonly"
-KNOWN_SCOPES = {READONLY, GMAIL}
+COMPOSE = "https://www.googleapis.com/auth/gmail.compose"
+KNOWN_SCOPES = {READONLY, GMAIL, COMPOSE}
 
 
 class FakeGoogle:
@@ -43,6 +48,12 @@ class FakeGoogle:
         self.fail_gmail: dict[str, httpx.Response] = {}
         self.network_down = False
         self.n = 0
+        self.drafts: dict[str, dict[str, dict]] = {}  # email -> draft id -> {"id", "message": {...raw}}
+        self.sent: list[dict] = []  # every message really "sent": {"email", "draft_id", "message_id"}
+        # Consumed one per drafts.send call: "timeout_after" (sent, then the answer is lost),
+        # "500_after" (sent, then 500), "timeout_before" (connection never made), "400", "403", "404".
+        self.send_faults: list[str] = []
+        self.rewrite_message_id = False  # simulate Gmail replacing the client's Message-ID on send
 
     # ---------- setup helpers
 
@@ -54,7 +65,7 @@ class FakeGoogle:
         q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
         assert q["client_id"] == CLIENT_ID and q["code_challenge_method"] == "S256"
         requested = set(q["scope"].split())
-        assert requested and requested <= KNOWN_SCOPES, q["scope"]  # never modify/send scopes
+        assert requested and requested <= KNOWN_SCOPES, q["scope"]  # never gmail.modify, mail.google.com or calendar writes
         self.auth_params.append(q)
         granted = requested - self.deny
         if q.get("include_granted_scopes") == "true":
@@ -188,13 +199,95 @@ class FakeGoogle:
             return httpx.Response(200, json={"kind": "calendar#freeBusy", "calendars": {"primary": {"busy": busy}}})
         return httpx.Response(403, json={"error": {"code": 403, "message": "Insufficient Permission", "errors": [{"reason": "insufficientPermissions"}]}})
 
+    # ---------- Gmail drafts (Phase 9.1)
+
+    def _new_message_id(self) -> str:
+        self.n += 1
+        return f"msg{self.n:06d}"
+
+    def _draft_thread(self, email: str, thread_id: str | None, raw: str) -> str | None:
+        """Gmail keeps a draft in `thread_id` only if that thread exists and the draft's
+        In-Reply-To/References name one of its messages; otherwise it starts a new thread."""
+        if not thread_id:
+            return None
+        h = _parse_raw(raw)["headers"]
+        refs = set(re.findall(r"<[^<>\s]+>", h.get("In-Reply-To", "") + " " + h.get("References", "")))
+        for msg in self.mailboxes.get(email, []):
+            if msg["threadId"] == thread_id:
+                hdrs = {x["name"].lower(): x["value"] for x in msg.get("payload", {}).get("headers", [])}
+                if hdrs.get("message-id") in refs:
+                    return thread_id
+        return None
+
+    def _drafts(self, req: httpx.Request, path: str, email: str) -> httpx.Response:
+        box = self.drafts.setdefault(email, {})
+        if req.method == "POST" and path == "/users/me/drafts":
+            m = json.loads(req.content)["message"]
+            raw = m["raw"]
+            self.n += 1
+            did = f"r{self.n:06d}"
+            mid = self._new_message_id()
+            tid = self._draft_thread(email, m.get("threadId"), raw) or f"t{mid}"
+            box[did] = {"id": did, "message": {"id": mid, "threadId": tid, "labelIds": ["DRAFT"], "raw": raw}}
+            return httpx.Response(200, json={"id": did, "message": {k: v for k, v in box[did]["message"].items() if k != "raw"}})
+        if req.method == "POST" and path == "/users/me/drafts/send":
+            fault = self.send_faults.pop(0) if self.send_faults else None
+            if fault == "timeout_before":
+                raise httpx.ConnectTimeout("connect timeout", request=req)
+            if fault == "timeout_unsent":  # the request reached Google but was lost before processing
+                raise httpx.ReadTimeout("read timeout", request=req)
+            if fault in ("400", "403"):
+                return httpx.Response(int(fault), json={"error": {"code": int(fault), "message": "refused",
+                                                                  "errors": [{"reason": "failedPrecondition"}]}})  # fmt: skip
+            did = json.loads(req.content)["id"]
+            d = box.pop(did, None)
+            if d is None or fault == "404":
+                return _not_found()
+            parsed = _parse_raw(d["message"]["raw"])
+            mid_header = parsed["headers"].get("Message-ID", "")
+            if self.rewrite_message_id:
+                mid_header = f"<CAgmail{self.n}@mail.gmail.com>"
+            h = parsed["headers"]
+            sent = gmail_message(d["message"]["id"], d["message"]["threadId"], h.get("From", email), h.get("To", ""),
+                                 h.get("Subject", ""), parsed["body"], self.clock(), labels=("SENT",), cc=h.get("Cc"),
+                                 extra_headers={"Message-ID": mid_header})  # fmt: skip
+            self.mailboxes.setdefault(email, []).append(sent)
+            self.sent.append({"email": email, "draft_id": did, "message_id": mid_header, "to": h.get("To", ""),
+                              "bcc": h.get("Bcc", ""), "subject": h.get("Subject", ""), "body": parsed["body"]})  # fmt: skip
+            if fault == "timeout_after":
+                raise httpx.ReadTimeout("read timeout", request=req)
+            if fault == "500_after":
+                return httpx.Response(500, json={"error": {"code": 500, "message": "backend error", "errors": [{"reason": "backendError"}]}})
+            return httpx.Response(200, json={"id": sent["id"], "threadId": sent["threadId"], "labelIds": ["SENT"]})
+        did = path.rsplit("/", 1)[1]
+        d = box.get(did)
+        if d is None:
+            return _not_found()
+        if req.method == "GET":
+            fmt = req.url.params.get("format", "full")
+            msg = {k: v for k, v in d["message"].items() if k != "raw" or fmt == "raw"}
+            return httpx.Response(200, json={"id": did, "message": msg})
+        if req.method == "PUT":
+            m = json.loads(req.content)["message"]
+            raw, new_id = m["raw"], self._new_message_id()
+            # Like Gmail: without the threadId (and matching headers) the draft leaves its thread.
+            tid = self._draft_thread(email, m.get("threadId"), raw) or f"t{new_id}"
+            d["message"] = {**d["message"], "id": new_id, "threadId": tid, "raw": raw}  # Gmail gives an updated draft a new message id
+            return httpx.Response(200, json={"id": did, "message": {k: v for k, v in d["message"].items() if k != "raw"}})
+        return _insufficient()
+
     # ---------- Gmail (read endpoints only; anything else is 403/405 like a read-only token gets)
 
     def _gmail(self, req: httpx.Request, path: str) -> httpx.Response:
         email = self._who(req)
         if email is None:
             return httpx.Response(401, json={"error": {"code": 401, "message": "Invalid Credentials", "errors": [{"reason": "authError"}]}})
-        if GMAIL not in self.token_scopes.get(req.headers["authorization"].removeprefix("Bearer "), set()):
+        scopes = self.token_scopes.get(req.headers["authorization"].removeprefix("Bearer "), set())
+        if path.startswith("/users/me/drafts"):
+            if COMPOSE not in scopes and not (req.method == "GET" and GMAIL in scopes):
+                return _insufficient()
+            return self._drafts(req, path, email)
+        if GMAIL not in scopes:
             return _insufficient()
         if email in self.fail_gmail:
             return self.fail_gmail[email]
@@ -232,6 +325,22 @@ class FakeGoogle:
         return _insufficient()
 
 
+def _parse_raw(raw: str) -> dict:
+    from email import message_from_bytes, policy
+
+    msg = message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=policy.default)
+    body = ""
+    for part in msg.walk():
+        if part.get_content_type() == "text/plain" and not part.get_filename():
+            body = part.get_content()
+            break
+    return {"headers": {k: str(v) for k, v in msg.items()}, "body": body}
+
+
+def _not_found() -> httpx.Response:
+    return httpx.Response(404, json={"error": {"code": 404, "message": "Requested entity was not found.", "errors": [{"reason": "notFound"}]}})
+
+
 def _insufficient() -> httpx.Response:
     return httpx.Response(403, json={"error": {"code": 403, "message": "Request had insufficient authentication scopes.",
                                                "errors": [{"reason": "insufficientPermissions"}]}})  # fmt: skip
@@ -264,6 +373,8 @@ def _matches(m: dict, q: str, now: datetime) -> bool:
             ok = {"unread": "UNREAD" in labels, "read": "UNREAD" not in labels}.get(val, True)
         elif op in ("from", "to", "subject"):
             ok = val in _header(m, op).lower()
+        elif op == "rfc822msgid":
+            ok = _header(m, "Message-ID").strip().strip("<>").lower() == val.strip("<>")
         elif op == "has":
             ok = val != "attachment" or "filename" in json.dumps(m["payload"]) and bool(re.search(r'"filename": "[^"]+"', json.dumps(m["payload"])))
         elif op == "newer_than":

@@ -33,7 +33,7 @@ class ConnectRequest(BaseModel):
     login_hint: str | None = None  # optional email to preselect on Google's screen
     # Read-only permissions to ask for. Adding one to a connected account asks Google only for
     # the new one (incremental authorisation); existing permissions are kept.
-    permissions: list[Literal["calendar", "gmail"]] = ["calendar"]
+    permissions: list[Literal["calendar", "gmail", "gmail_write"]] = ["calendar"]
 
 
 class ConnectStart(BaseModel):
@@ -41,7 +41,7 @@ class ConnectStart(BaseModel):
     label: str
     expires_at: datetime
     permissions: list[str]
-    instructions: str = "Open authorization_url in your browser and approve the read-only access requested."
+    instructions: str = "Open authorization_url in your browser and approve the access requested."
 
 
 class PermissionResult(BaseModel):
@@ -62,7 +62,7 @@ def list_accounts(request: Request):
 
 @router.post("/google/connect", response_model=ConnectStart)
 def start_connect(body: ConnectRequest, request: Request):
-    perms = list(dict.fromkeys(body.permissions)) or ["calendar"]
+    perms: list[str] = [str(p) for p in dict.fromkeys(body.permissions)] or ["calendar"]
     url, expires = connector(request).start(body.label, body.login_hint, tuple(perms))
     return ConnectStart(authorization_url=url, label=body.label, expires_at=expires, permissions=perms)
 
@@ -70,7 +70,7 @@ def start_connect(body: ConnectRequest, request: Request):
 @router.get("/google/connect", include_in_schema=True)
 def start_connect_redirect(
     request: Request, label: Annotated[Literal["work", "personal"], Query()] = "work",
-    permissions: Annotated[str, Query(pattern=r"^(calendar|gmail)(,(calendar|gmail))?$")] = "calendar",
+    permissions: Annotated[str, Query(pattern=r"^(calendar|gmail|gmail_write)(,(calendar|gmail|gmail_write)){0,2}$")] = "calendar",
 ):  # fmt: skip
     """Convenience for a browser: redirects straight to Google's consent screen.
 
@@ -90,11 +90,15 @@ async def oauth_callback(
         return _page("ALIS couldn't connect the account", str(exc), 400)
     except GoogleError as exc:
         return _page("ALIS couldn't connect the account", str(exc), 503)
-    granted = [n for n, ok in (("Calendar", acc.permissions.get("calendar")), ("Gmail", acc.permissions.get("gmail"))) if ok]
+    from app.integrations.google.oauth import PERMISSION_NAMES
+
+    granted = [PERMISSION_NAMES[n] for n in PERMISSION_NAMES if acc.permissions.get(n)]
+    note = ("ALIS can create Gmail drafts, and sends an email only after you approve that exact message."
+            if acc.permissions.get("gmail_write") else "ALIS can't send, change or delete anything.")  # fmt: skip
     return _page(
         "Connected",
-        f"Your {acc.label} Google account {acc.email} is connected to ALIS with read-only access to: "
-        f"{', '.join(granted) or 'nothing'}. ALIS can't send, change or delete anything. You can close this tab.",
+        f"Your {acc.label} Google account {acc.email} is connected to ALIS with: {', '.join(granted) or 'nothing'}. "
+        f"{note} You can close this tab.",
         200,
     )
 
@@ -111,7 +115,7 @@ async def disconnect(selector: str, request: Request):
 
 
 @router.post("/{selector}/permissions/{permission}/disconnect", response_model=PermissionResult)
-def disable_permission(selector: str, permission: Literal["calendar", "gmail"], request: Request):
+def disable_permission(selector: str, permission: Literal["calendar", "gmail", "gmail_write"], request: Request):
     """Stop ALIS using one permission (e.g. Gmail) while keeping the other.
 
     This is enforced inside ALIS. Google grants an app's permissions together, so the only way to

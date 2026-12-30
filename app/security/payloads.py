@@ -68,6 +68,13 @@ class _Mail(_Strict):
     _a = field_validator("to", "cc", "bcc")(_addresses)
     _s = field_validator("subject")(_no_control)
 
+    @field_validator("subject")
+    @classmethod
+    def _one_line(cls, v: str) -> str:
+        if "\r" in v or "\n" in v:  # a header value: a line break would start a new header
+            raise ValueError("The subject must be a single line.")
+        return v
+
     @field_validator("body")
     @classmethod
     def _body(cls, v: str) -> str:
@@ -84,15 +91,88 @@ class _Mail(_Strict):
 
 class EmailSend(_Mail):
     subject: str = Field(min_length=1, max_length=998)
+    # Phase 9.1: the Gmail draft to send. Real sending always goes through a draft.
+    draft_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
+_MSGID = re.compile(r"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,200}@[A-Za-z0-9.\[\]:-]{1,255}>$")
+_DRAFT_ID = r"^[A-Za-z0-9_-]{1,128}$"
+
+
+def _msgid(v: str) -> str:
+    if not _MSGID.match(v):
+        raise ValueError("Not a valid Message-ID.")
+    return v
+
+
+class OriginalMessage(_Strict):
+    """The message being answered or forwarded, as ALIS itself read it from Gmail (Phase 9.2).
+    Never taken from the model or a caller: DraftService fills it from the Gmail API response."""
+
+    gmail_id: str = Field(pattern=_GOOGLE_ID.pattern)
+    thread_id: str = Field(pattern=_GOOGLE_ID.pattern)
+    message_id: str = Field(max_length=998)  # its RFC 5322 Message-ID header
+    sender: str = Field(min_length=1, max_length=320)
+    subject: str = Field(default="", max_length=998)
+    date: str = Field(default="", max_length=64)
+
+    _m = field_validator("message_id")(_msgid)
+    _c = field_validator("sender", "subject", "date")(_no_control)
+
+    @field_validator("sender", "subject", "date")
+    @classmethod
+    def _single(cls, v: str) -> str:
+        if "\r" in v or "\n" in v:
+            raise ValueError("Header values must be a single line.")
+        return v
 
 
 class EmailReply(_Mail):
-    in_reply_to: str = Field(pattern=_GOOGLE_ID.pattern)  # the Gmail message being answered
+    """Reply to the sender (Reply-To, else From). Always prepared as a Gmail draft in the thread."""
+
+    subject: str = Field(min_length=1, max_length=998)
+    draft_id: str = Field(pattern=_DRAFT_ID)
+    original: OriginalMessage
     thread_id: str = Field(pattern=_GOOGLE_ID.pattern)
+    in_reply_to: str = Field(max_length=998)  # header value: the original's Message-ID
+    references: list[str] = Field(min_length=1, max_length=100)
+
+    _r = field_validator("in_reply_to")(_msgid)
+
+    @field_validator("references")
+    @classmethod
+    def _refs(cls, v: list[str]) -> list[str]:
+        for x in v:
+            _msgid(x)
+        if len(set(v)) != len(v):
+            raise ValueError("References must not repeat a Message-ID.")
+        return v
+
+    @model_validator(mode="after")
+    def _threaded(self):
+        # The reply headers must describe exactly the original message and its thread.
+        if self.thread_id != self.original.thread_id:
+            raise ValueError("The thread doesn't match the original message's thread.")
+        if self.in_reply_to != self.original.message_id or self.references[-1] != self.in_reply_to:
+            raise ValueError("In-Reply-To and References must end with the original Message-ID.")
+        return self
+
+
+class EmailReplyAll(EmailReply):
+    """Reply to the sender and every other recipient: a distinct action, never merged with a reply."""
 
 
 class EmailForward(_Mail):
-    source_message_id: str = Field(pattern=_GOOGLE_ID.pattern)
+    """Forward as a new message in a new thread: no thread or reply headers can be given."""
+
+    subject: str = Field(min_length=1, max_length=998)
+    draft_id: str = Field(pattern=_DRAFT_ID)
+    original: OriginalMessage
+
+
+# Draft-based email actions: at most one may be in flight per (account, draft).
+DRAFT_ACTIONS = frozenset({ActionType.EMAIL_SEND, ActionType.EMAIL_REPLY, ActionType.EMAIL_REPLY_ALL,
+                           ActionType.EMAIL_FORWARD})  # fmt: skip
 
 
 def _utc(v: datetime) -> datetime:
@@ -211,6 +291,7 @@ class ReminderDelete(_Strict):
 PAYLOADS: dict[ActionType, type[_Strict]] = {
     ActionType.EMAIL_SEND: EmailSend,
     ActionType.EMAIL_REPLY: EmailReply,
+    ActionType.EMAIL_REPLY_ALL: EmailReplyAll,
     ActionType.EMAIL_FORWARD: EmailForward,
     ActionType.CALENDAR_CREATE: CalendarCreate,
     ActionType.CALENDAR_MODIFY: CalendarModify,

@@ -78,7 +78,7 @@ def test_every_action_has_a_policy():
     assert {"task.create", "task.edit", "task.complete", "reminder.create", "reminder.edit", "reminder.snooze",
             "reminder.dismiss"} <= auto  # fmt: skip
     confirm = {a.value for a in ActionType if eng.evaluate(a).policy == Policy.CONFIRM}
-    assert confirm == {"task.delete", "reminder.delete", "email.send", "email.reply", "email.forward",
+    assert confirm == {"task.delete", "reminder.delete", "email.send", "email.reply", "email.reply_all", "email.forward",
                        "calendar.create_event", "calendar.modify_event", "calendar.cancel_event",
                        "calendar.respond_invitation", "external.delete"}  # fmt: skip
     reads = {a.value for a in ActionType if eng.evaluate(a).policy == Policy.READ_ONLY}

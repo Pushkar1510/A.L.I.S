@@ -166,7 +166,8 @@ def _details(a: ApprovalOut) -> str:
         m = p["message"]
         body = m.get("body")
         rows = _rows([("From", m.get("from")), ("To", m.get("to")), ("Cc", m.get("cc")), ("Bcc", m.get("bcc")),
-                      ("Subject", m.get("subject")), ("Attachments", [x["filename"] for x in m.get("attachments", [])])])  # fmt: skip
+                      ("Subject", m.get("subject")), ("Attachments", [x["filename"] for x in m.get("attachments", [])]),
+                      ("Gmail draft", m.get("draft_id")), ("Message-ID", m.get("message_id"))])  # fmt: skip
         shown = f"<pre>{e(body)}</pre>" if body is not None else "<p><i>The body is no longer stored (only its SHA-256).</i></p>"
         return f"<table>{rows}</table><h3>Complete message</h3>{shown}"
     if "calendar" in p:
@@ -188,7 +189,8 @@ def review_page(approval_id: str, ctl: Ctl):
     acc = a.payload.get("account") or {}
     rows = _rows([("Action", a.action_description), ("Account", f"{acc.get('label')} ({acc.get('email')})" if acc else "Local (this computer)"),
                   ("Status", a.status), ("Reversible", "Yes (undo)" if a.reversible else "No"),
-                  ("Simulated", "Yes: nothing will be sent or changed in Google" if a.simulated else "No"),
+                  ("Simulated", "Yes: nothing will be sent or changed in Google" if a.simulated else
+                   ("No: approving and running this really sends it from your Gmail account" if a.external else "No")),
                   ("Expires", a.expires_at.isoformat()), ("Payload hash", a.payload_hash)])  # fmt: skip
     buttons, warning = "", ""
     if a.integrity != "ok":  # no controls at all for a record that fails its integrity check

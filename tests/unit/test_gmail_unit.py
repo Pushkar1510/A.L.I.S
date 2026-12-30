@@ -414,11 +414,16 @@ async def test_client_errors_are_reported_not_guessed():
 
 
 def test_only_read_only_scopes_are_allowed():
-    assert ALLOWED_SCOPES == {SCOPE_CALENDAR_READONLY, SCOPE_GMAIL_READONLY}
-    for s in ALLOWED_SCOPES:
-        assert s.endswith(".readonly")
-    assert permissions_of([SCOPE_CALENDAR_READONLY]) == {"calendar": True, "gmail": False}
-    assert permissions_of([SCOPE_CALENDAR_READONLY, SCOPE_GMAIL_READONLY, "https://mail.google.com/"]) == {"calendar": True, "gmail": True}
+    from app.integrations.google.oauth import SCOPE_GMAIL_COMPOSE
+
+    # Phase 9.1 adds exactly one non-read-only scope, gmail.compose (drafts and sending drafts).
+    assert ALLOWED_SCOPES == {SCOPE_CALENDAR_READONLY, SCOPE_GMAIL_READONLY, SCOPE_GMAIL_COMPOSE}
+    assert SCOPE_GMAIL_COMPOSE == "https://www.googleapis.com/auth/gmail.compose"
+    for s in ALLOWED_SCOPES - {SCOPE_GMAIL_COMPOSE}:
+        assert s.endswith(".readonly")  # no Calendar write scope, no gmail.modify / mail.google.com
+    assert permissions_of([SCOPE_CALENDAR_READONLY]) == {"calendar": True, "gmail": False, "gmail_write": False}
+    assert permissions_of([SCOPE_CALENDAR_READONLY, SCOPE_GMAIL_READONLY, "https://mail.google.com/"]) == {
+        "calendar": True, "gmail": True, "gmail_write": False}
 
 
 def _oauth(handler=None):

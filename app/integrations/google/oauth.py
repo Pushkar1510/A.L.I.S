@@ -1,6 +1,7 @@
 """Google OAuth 2.0 for installed apps: authorization code + PKCE (S256) + state, loopback redirect.
 
-Only `calendar.readonly` is requested. Nothing here logs or returns tokens, authorization codes,
+A new connection asks for `calendar.readonly`; `gmail.readonly` and (Phase 9.1) `gmail.compose`
+are added incrementally, each only when the user asks for it. Nothing here logs or returns tokens, authorization codes,
 code verifiers or the client secret.
 
 Flow (https://developers.google.com/identity/protocols/oauth2/native-app):
@@ -30,9 +31,15 @@ from app.integrations.google.tokens import GoogleTokens
 
 SCOPE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
 SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+# Phase 9.1: create, read, update and send *drafts*. The narrowest Gmail scope that covers drafts
+# (gmail.send can't create drafts; gmail.modify/mail.google.com are far broader and never requested).
+SCOPE_GMAIL_COMPOSE = "https://www.googleapis.com/auth/gmail.compose"
 SCOPES = [SCOPE_CALENDAR_READONLY]  # default for a new connection
-# The only scopes ALIS ever requests: read-only, one per permission. No send/modify/compose scopes.
-PERMISSIONS = {"calendar": SCOPE_CALENDAR_READONLY, "gmail": SCOPE_GMAIL_READONLY}
+# The only scopes ALIS ever requests, one per permission. Nothing that can modify labels, delete,
+# or change settings, and no Calendar write scope.
+PERMISSIONS = {"calendar": SCOPE_CALENDAR_READONLY, "gmail": SCOPE_GMAIL_READONLY, "gmail_write": SCOPE_GMAIL_COMPOSE}
+PERMISSION_NAMES = {"calendar": "Calendar (read-only)", "gmail": "Gmail (read-only)",
+                    "gmail_write": "Gmail drafts and approved sending"}  # fmt: skip
 ALLOWED_SCOPES = frozenset(PERMISSIONS.values())
 _NOT_GRANTED = {
     SCOPE_CALENDAR_READONLY: (
@@ -42,6 +49,11 @@ _NOT_GRANTED = {
     SCOPE_GMAIL_READONLY: (
         "Gmail read access wasn't granted (the box on Google's consent screen was unticked, or your administrator "
         "blocks it). Nothing else changed. Connect Gmail again and allow 'View your email messages and settings'."
+    ),
+    SCOPE_GMAIL_COMPOSE: (
+        "Gmail draft access wasn't granted (the box on Google's consent screen was unticked, or your administrator "
+        "blocks it). Nothing else changed: read-only Gmail and Calendar keep working. To allow drafts and approved "
+        "sending, connect again and allow 'Manage drafts and send emails'."
     ),
 }
 
@@ -173,7 +185,7 @@ class GoogleOAuth:
         incremental: bool = False,
     ) -> str:  # fmt: skip
         if not scopes or not set(scopes) <= ALLOWED_SCOPES:
-            raise ValueError("Only ALIS's read-only scopes may be requested.")
+            raise ValueError("Only ALIS's own scopes may be requested.")
         params = {
             "response_type": "code",
             "client_id": self.client.client_id,
@@ -246,6 +258,6 @@ class GoogleOAuth:
             if scope not in granted:
                 # Granular consent: the user may untick a box on Google's screen.
                 raise OAuthFlowError("scope_not_granted", _NOT_GRANTED.get(scope, "A requested permission wasn't granted."))
-        granted = [g for g in granted if g in ALLOWED_SCOPES]  # remember only ALIS's own read-only scopes
+        granted = [g for g in granted if g in ALLOWED_SCOPES]  # remember only ALIS's own scopes
         refresh = data.get("refresh_token") if isinstance(data.get("refresh_token"), str) else previous_refresh
         return GoogleTokens(access, refresh, self.clock() + timedelta(seconds=float(expires)), granted)

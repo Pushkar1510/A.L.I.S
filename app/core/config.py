@@ -114,6 +114,9 @@ class Settings(BaseSettings):
 
     # Phase 7: read-only Gmail. Email content is fetched on request, never stored.
     gmail_max_results: int = Field(default=20, ge=1, le=100)  # per list/search request
+    # Phase 9.1: really send approved emails through Gmail. Off by default: approved sends are then
+    # simulated, even when the gmail_write permission is granted.
+    gmail_send_enabled: bool = False
     gmail_briefing_scan: int = Field(default=40, ge=1, le=100)  # unread inbox messages examined
     gmail_briefing_section_limit: int = Field(default=5, ge=1, le=50)
     gmail_waiting_days: int = Field(default=7, ge=1, le=60)  # look-back for "waiting for response"

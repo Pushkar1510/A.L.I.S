@@ -27,6 +27,7 @@ Lifecycle of an action whose policy is CONFIRM:
 from __future__ import annotations
 
 import hmac
+import inspect
 import logging
 import re
 import secrets
@@ -55,6 +56,7 @@ from app.db.models import (
     Task,
 )
 from app.db.session import Database
+from app.integrations.google.gmail_mime import message_id_for
 from app.security import payloads as P
 from app.security.keys import ApprovalKeyError, KeyProvider
 from app.security.policy import ActionSpec, ActionType, Decision, Policy, PolicyEngine
@@ -127,7 +129,14 @@ class AutoRecord:
 
 class ExecutionFailed(Exception):
     """Raised by an executor only when it KNOWS the action did not take effect (e.g. the service
-    rejected the request before doing anything). Any other exception means "outcome unknown"."""
+    rejected the request before doing anything). Any other exception means "outcome unknown".
+
+    The message is recorded only when `public=True`: the executor wrote it itself and it contains
+    no payload content (ALIS's Gmail executor names fields, never their values)."""
+
+    def __init__(self, message: str = "", *, public: bool = False) -> None:
+        super().__init__(message)
+        self.public = public
 
 
 Reconciled = Literal["happened", "not_happened", "unknown"]
@@ -174,6 +183,12 @@ def _strip(d: dict[str, Any]) -> dict[str, Any]:
 
 def _digest(data: Any) -> str:
     return P.body_digest(P.canonical(data).decode())
+
+
+def _draft_fingerprint(account_id: str | None, draft_id: str) -> str:
+    """Shared by every draft-based action (send, reply, reply-all, forward). The key keeps the
+    Phase 9.1 form, so requests made before Phase 9.2 still collide with new ones."""
+    return _digest({"action": ActionType.EMAIL_SEND.value, "account_id": account_id, "draft_id": draft_id})
 
 
 class ApprovalController:
@@ -367,7 +382,7 @@ class ApprovalController:
             conversation_id=row.conversation_id, account_id=row.account_id,
             account_email=account_email or (row.payload.get("account") or {}).get("email"),
             summary=row.summary, payload=row.payload, payload_hash=row.payload_hash, status=row.status,
-            reversible=row.reversible, external=row.external, simulated=row.external, created_at=row.created_at,
+            reversible=row.reversible, external=row.external, simulated=self._simulated(row), created_at=row.created_at,
             expires_at=row.expires_at, decided_at=row.decided_at, approved_at=row.approved_at,
             executed_at=row.executed_at, result=row.result, failure_reason=row.failure_reason,
             review_url=f"/approvals/{row.id}", integrity=self._integrity(row),
@@ -385,6 +400,8 @@ class ApprovalController:
         "auto_failed" event (nothing changed, so a failure to write it never alters the outcome).
         """
         d = self.evaluate(action)
+        if d.spec is not None and d.spec.external and d.policy == Policy.AUTO:
+            raise ValueError("External AUTO actions use external_auto().")
         if not d.allowed or d.policy not in (Policy.AUTO, Policy.READ_ONLY):
             self._audit_best_effort("policy_denied", d.action, conversation_id=conversation_id, policy=d.policy, reason=d.reason)
             raise PermissionDenied(d.reason if not d.allowed else f"{self._spec(d).description} needs an approval first.")
@@ -455,12 +472,13 @@ class ApprovalController:
                        "sha256": self._reminder_digest(r)}  # fmt: skip
                 return {**payload, "record": rec}, f"Delete the reminder “{r.title}”"
         account = {"id": acc.id, "label": acc.label, "email": acc.email}
-        if action in (ActionType.EMAIL_SEND, ActionType.EMAIL_REPLY, ActionType.EMAIL_FORWARD):
+        if action in P.DRAFT_ACTIONS:
             if not acc.email:
                 raise ConflictError("The account's address is unknown; reconnect it first.")
             msg = {**payload, "from": acc.email.lower()}
             n = len(msg["to"]) + len(msg["cc"]) + len(msg["bcc"])
-            verb = {ActionType.EMAIL_SEND: "Send", ActionType.EMAIL_REPLY: "Reply", ActionType.EMAIL_FORWARD: "Forward"}[action]
+            verb = {ActionType.EMAIL_SEND: "Send", ActionType.EMAIL_REPLY: "Reply",
+                    ActionType.EMAIL_REPLY_ALL: "Reply to all", ActionType.EMAIL_FORWARD: "Forward"}[action]  # fmt: skip
             subj = msg.get("subject") or "(no subject)"
             return {"account": account, "message": msg}, f"{verb} “{subj[:120]}” from {acc.email} to {n} recipient(s)"
         title = payload.get("event", {}).get("title") or payload.get("event_title") or payload.get("description") or ""
@@ -471,7 +489,9 @@ class ApprovalController:
             f"{what} “{title[:120]}” in the {acc.label} account"
 
     def propose(self, action: str, payload: dict[str, Any], account: str | None = None,
-                conversation_id: str | None = None) -> ApprovalOut:  # fmt: skip
+                conversation_id: str | None = None, facts: dict[str, Any] | None = None) -> ApprovalOut:  # fmt: skip
+        """`facts` are values ALIS itself read from Google (never from a caller or the model), e.g.
+        the Gmail message id behind a draft. They are bound into the payload like everything else."""
         d = self.evaluate(action)
         if not d.allowed:
             self._audit_best_effort("policy_denied", d.action, conversation_id=conversation_id, policy=d.policy, reason=d.reason)
@@ -492,8 +512,19 @@ class ApprovalController:
         now = self._now()
         aid, nonce = str(uuid.uuid4()), secrets.token_hex(16)
         acc_id = acc.id if acc else None
-        digest = P.payload_hash(aid, a.value, acc_id, full, nonce)
         fingerprint = _digest({"action": a.value, "account_id": acc_id, "payload": full})
+        if a in P.DRAFT_ACTIONS and full["message"].get("draft_id"):
+            # One in-flight send per draft, whatever its content or action (send, reply, reply-all,
+            # forward): editing the draft or changing the action can't get a second send past an
+            # uncertain first one (Phase 8.3 guard + 0006 unique index).
+            fingerprint = _draft_fingerprint(acc_id, full["message"]["draft_id"])
+            msg = dict(full["message"])
+            # Deterministic per approval, bound and stored before anything is sent; used to find the
+            # message in Sent when an outcome is uncertain.
+            msg["message_id"] = message_id_for("send", aid, msg["from"])
+            msg["draft_message_id"] = str((facts or {}).get("draft_message_id") or "")[:128] or None
+            full = {**full, "message": msg}
+        digest = P.payload_hash(aid, a.value, acc_id, full, nonce)
         expires = now + self.ttl
         with self.db.session() as s:
             dup = s.scalars(select(ApprovalRequest.id).where(
@@ -774,7 +805,8 @@ class ApprovalController:
             result = self._call(row)
         except ExecutionFailed as exc:
             # Never store the executor's message: it may echo payload content or service details.
-            reason = f"The service refused the action; nothing happened ({type(exc).__name__})."
+            reason = (str(exc)[:300] if exc.public and str(exc) else
+                      f"The service refused the action; nothing happened ({type(exc).__name__}).")  # fmt: skip
             return self._record_outcome(approval_id, S.FAILED, failure_reason=reason, event="execution_failed", outcome="not_done")
         except Exception as exc:  # noqa: BLE001 - an unexpected error: the outcome is unknown
             logger.warning("Approved action %s (%s): outcome unknown (%s)", row.id, row.action_type, type(exc).__name__)
@@ -826,6 +858,12 @@ class ApprovalController:
 
         return self._tx(tx)
 
+    def _started_at(self, approval_id: str) -> datetime | None:
+        """When execution began: the first `execution_started` audit event (append-only)."""
+        with self.db.session() as s:
+            return s.scalar(select(func.min(AuditEvent.created_at)).where(
+                AuditEvent.approval_id == approval_id, AuditEvent.event == "execution_started"))  # fmt: skip
+
     def reconcile(self, approval_id: str) -> ApprovalOut:
         """Ask the executor (by idempotency key) what happened; unchanged if it can't tell."""
         self._key()
@@ -835,12 +873,71 @@ class ApprovalController:
                 return self.out(row)
         ex = self._executors.get(ActionType(row.action_type))
         rec = getattr(ex, "reconcile", None)
-        verdict: Reconciled = rec(row, row.idempotency_key or f"alis-{row.id}") if rec is not None else "unknown"
+        key = row.idempotency_key or f"alis-{row.id}"
+        verdict: Reconciled = "unknown"
+        if rec is not None:
+            try:
+                if "started_at" in inspect.signature(rec).parameters:
+                    verdict = rec(row, key, started_at=self._started_at(row.id))
+                else:
+                    verdict = rec(row, key)
+            except Exception as exc:  # noqa: BLE001 - no evidence is not evidence
+                logger.warning("Reconciling %s failed (%s); outcome stays unknown.", row.id, type(exc).__name__)
+                verdict = "unknown"
+        self._audit_best_effort("outcome_reconciled", row.action_type, approval_id=row.id, account_id=row.account_id,
+                                verdict=verdict if verdict in ("happened", "not_happened") else "unknown")  # fmt: skip
         if verdict == "happened":
             return self.resolve(approval_id, "happened", via="reconcile")
         if verdict == "not_happened":
             return self.resolve(approval_id, "did_not_happen", via="reconcile")
         return self.get(approval_id)
+
+    def open_sends_for_draft(self, account_id: str, draft_id: str) -> list[ApprovalOut]:
+        """Pending or approved sends of this draft, so asking again doesn't pile up requests."""
+        fp = _draft_fingerprint(account_id, draft_id)
+        with self.db.session() as s:
+            rows = list(s.scalars(select(ApprovalRequest).where(
+                ApprovalRequest.owner_id == self.owner, ApprovalRequest.fingerprint == fp,
+                ApprovalRequest.status.in_([S.PENDING, S.APPROVED])).order_by(ApprovalRequest.created_at.desc())))  # fmt: skip
+            return [self.out(r) for r in rows if not self._expire_if_due(s, r) and self._intact(r)]
+
+    def _simulated(self, row: ApprovalRequest) -> bool:
+        if not row.external:
+            return False
+        if isinstance(row.result, dict) and "simulated" in row.result:  # what actually happened
+            return bool(row.result["simulated"])
+        try:
+            return isinstance(self._executors.get(ActionType(row.action_type)), SimulatedExecutor)
+        except ValueError:
+            return True
+
+    def install_executor(self, action: ActionType, executor: Any) -> None:
+        """Replace the simulated executor for one external action (startup wiring only)."""
+        if action in LOCAL_ACTIONS or action not in P.PAYLOADS:
+            raise ValueError("Only external actions have executors.")
+        self._executors[action] = executor
+
+    @contextmanager
+    def external_auto(self, action: ActionType, account_id: str | None, conversation_id: str | None = None,
+                      **details: Any) -> Iterator[AutoRecord]:  # fmt: skip
+        """An AUTO external action that sends nothing (creating a Gmail draft). The policy is checked
+        first; the attempt is audited *before* any request (if that audit can't be written, nothing
+        is attempted), and the outcome after it. Never used for anything that sends."""
+        d = self.evaluate(action)
+        if not d.allowed or d.policy != Policy.AUTO or not self._spec(d).external:
+            self._audit_best_effort("policy_denied", d.action, conversation_id=conversation_id, policy=d.policy, reason=d.reason)
+            raise PermissionDenied(d.reason if not d.allowed else f"{self._spec(d).description} needs an approval first.")
+        self.audit("auto_started", d.action, account_id=account_id, conversation_id=conversation_id, policy=d.policy, **details)
+        rec = AutoRecord()
+        try:
+            yield rec
+        except Exception as exc:
+            self._audit_best_effort("auto_failed", d.action, account_id=account_id, conversation_id=conversation_id,
+                                    policy=d.policy, error=type(exc).__name__)  # fmt: skip
+            raise
+        # Already done at Google: a failure to record it must not turn a success into an error.
+        self._audit_best_effort("auto_executed", d.action, account_id=account_id, conversation_id=conversation_id,
+                                policy=d.policy, **rec.details)  # fmt: skip
 
     def recover(self) -> int:
         """At startup: a request left `executing` (crash/DB error mid-run) is never retried.

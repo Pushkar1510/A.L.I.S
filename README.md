@@ -553,6 +553,9 @@ shown as Google reports it.
 
 ## Gmail (read-only)
 
+(Drafts and approved sending are a separate, optional permission: see
+[Gmail drafts and sending](#gmail-drafts-and-sending-phase-91).)
+
 ALIS can read the **work** account's mailbox: list, search, open and summarise email, sort it into
 categories, build an inbox briefing and point out requests made of you. It **cannot** send, reply,
 forward, draft in Gmail, archive, delete, label, mark read/unread, unsubscribe or change settings.
@@ -870,16 +873,14 @@ actions are marked `reversible: false`, because no genuine safe reversal exists 
 ### What is implemented, and what is reserved
 
 - **Implemented:** the registry, approvals with payload binding, expiry, concurrency protection,
-  the audit trail, the review page and API, and local deletions through approvals.
-- **Simulated:** every external action (send, reply, forward, every calendar change, external
-  delete) runs through a simulated executor. It returns `"simulated": true,
-  "external_call_made": false` and makes no network call.
-- **Why external writes stay disabled:** ALIS holds only `gmail.readonly` and `calendar.readonly`,
-  and the Google clients allow only reads. Real executors, and the write scopes they'd need, are
-  reserved for a later phase, after the approval flow has been used and reviewed.
-- **Not yet supported:** chat doesn't prepare email or calendar approvals; those are refused as
-  before, and approvals for them come from the API. There's no attachment upload: attachments
-  are referenced by id and SHA-256 only.
+  the audit trail, the review page and API, local deletions through approvals, and (Phase 9.1)
+  Gmail drafts and sending approved drafts. See [Gmail drafts and sending](#gmail-drafts-and-sending-phase-91).
+- **Real only when switched on:** sending an approved Gmail draft, if `ALIS_GMAIL_SEND_ENABLED=true`
+  and the account has the `gmail_write` permission. Otherwise sending is simulated.
+- **Simulated:** reply, forward, every calendar change and external delete. They return
+  `"simulated": true, "external_call_made": false` and make no network call.
+- **Not yet supported:** Calendar writes, replies and forwards, attachments, HTML email, and
+  personal accounts.
 
 ### Testing approvals
 
@@ -888,6 +889,71 @@ account or action, replay, concurrency (threads), forged ids, cross-site request
 injection and chat bypass attempts, undo and the audit trail, plus (8.2) crash injection,
 outcome resolution, forced audit failures, key-file attacks, concurrent startup and the sweep. All of it runs against the fake
 Google API, and each test checks that no write request was made.
+
+## Gmail drafts and sending (Phase 9.1)
+
+ALIS can create Gmail drafts and send a draft **after you approve that exact message**. Nothing is
+ever sent automatically, in bulk, or from chat.
+
+### Permission
+
+Drafts and sending use one extra Google scope, `gmail.compose`, shown as the `gmail_write`
+permission ("Gmail drafts and approved sending"), separate from read-only Gmail and Calendar. It's
+the narrowest Gmail scope that covers drafts; ALIS never asks for `gmail.modify`, `mail.google.com`
+or any Calendar write scope. It's added incrementally to a connected work account that already
+reads Gmail (your account, Calendar and read-only Gmail stay as they are):
+
+```bash
+xdg-open "http://127.0.0.1:8000/api/accounts/google/connect?label=work&permissions=gmail_write"
+curl -s http://127.0.0.1:8000/api/gmail/work/write-status        # what's granted; is sending on?
+```
+
+If you untick the box on Google's screen, nothing changes. To stop ALIS using it:
+`POST /api/accounts/work/permissions/gmail_write/disconnect` (read-only Gmail and Calendar keep
+working; turning off read-only Gmail turns this off too). Google keeps the grant until you
+disconnect the account or remove ALIS at https://myaccount.google.com/permissions.
+
+**Real sending is off by default.** With `ALIS_GMAIL_SEND_ENABLED=false`, approved sends are
+simulated. Set it to `true` in `.env` and restart when you want approved drafts to be sent.
+
+### Workflow
+
+1. **Draft** (sends nothing): `POST /api/gmail/work/drafts` with `{"to": [...], "cc": [...],
+   "bcc": [...], "subject": "...", "body": "..."}`, or in chat: *"Draft an email to
+   ana@corp.example about the revised quote"*. Plain text only. Recipients must be full addresses
+   on the first line of your request; ALIS never guesses them, and addresses in pasted text are
+   ignored. The draft goes to your Gmail Drafts folder; the attempt is audited (recipient count and
+   a body hash, never the content).
+2. **Look**: `GET /api/gmail/work/drafts/{draft_id}`, or *"show me the draft"*.
+3. **Prepare the send**: `POST /api/gmail/work/drafts/{draft_id}/send`, or *"send this email"*. This
+   only creates an approval bound to the account, To, Cc, Bcc, subject, exact body, draft id and a
+   deterministic Message-ID (`<alis.send.<approval id>@<your domain>>`). Chat then gives you the
+   review link; replying "yes", "approved" or "send it" in chat does nothing.
+4. **Review and approve** at `/approvals/{id}` (the complete message and every recipient), then
+   **run it** there or with `POST /api/approvals/{id}/approve` and `/execute`.
+
+When it runs, ALIS re-reads the draft and refuses (nothing sent) if anything differs from what you
+approved, rewrites it with exactly the approved content and Message-ID, and calls Gmail's
+`drafts.send` once. A draft with attachments or without a plain-text part can't be sent through
+ALIS. The only code that can call Gmail's send is the approval controller's executor
+(`app/services/gmail_send.py`); `app/integrations/google/gmail_write.py` allows only drafts
+(create, get, update, send) and has no `messages.send`.
+
+### Duplicate sends and uncertain outcomes
+
+- **What Google guarantees:** Gmail removes a draft when it is sent, so one draft can't be sent
+  twice. Gmail has no idempotency key for sending and doesn't promise to keep a client's
+  Message-ID, so **ALIS can't guarantee exactly-once delivery**. It guarantees at most one send
+  *attempt* per approval and per draft, and never retries.
+- Only one send per draft can be in flight (`executing` or `outcome_unknown`) at a time, enforced in
+  the claim transaction and by the database's unique index; editing the draft doesn't get around it.
+- Anything that fails before the send request goes out, and any refusal by Google (4xx), is
+  `failed`: nothing was sent. A timeout, lost connection or 5xx *after* the request was sent is
+  `outcome_unknown` ("may have happened"); it's never retried automatically.
+- **Reconcile** (`POST /api/approvals/{id}/reconcile`) checks Gmail: *happened* if a message in Sent
+  carries the approval's Message-ID (or the draft's message is now SENT); *did not happen* only if
+  the draft still exists, unsent, at least 10 minutes after the attempt began; otherwise it stays
+  unknown, and you decide with *It happened* / *It did not happen* after checking Sent yourself.
 
 ## Model benchmark
 
@@ -919,8 +985,11 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
 - **Undo covers one change at a time** and only while it's still safely reversible. There's no
   redo.
 - **History context for ordinary chat** is the last 10 messages, with no summarisation.
-- **Gmail is read-only and work-account only.** ALIS can't send or change mail. Drafts are
-  text in chat, not Gmail drafts. Categories, deadlines and action items are rule-based, so
+- **Gmail is work-account only.** Without the optional `gmail_write` permission it's read-only.
+  With it, ALIS creates plain-text drafts and sends a draft only after you approve it (and only
+  if `ALIS_GMAIL_SEND_ENABLED=true`); it never changes labels, deletes, replies or forwards, and
+  can't send attachments or HTML. Exactly-once delivery can't be guaranteed (see the Gmail drafts
+  section). Categories, deadlines and action items are rule-based, so
   implicit requests, sarcasm or non-English mail may be missed (they fall back to FYI). The
   briefing examines up to `ALIS_GMAIL_BRIEFING_SCAN` unread messages, and "waiting for response"
   looks back `ALIS_GMAIL_WAITING_DAYS` days.

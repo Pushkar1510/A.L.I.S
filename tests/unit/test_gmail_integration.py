@@ -127,17 +127,17 @@ def no_writes(google):
 def test_adding_gmail_keeps_calendar_and_account(client, google):
     _flow(client, google, WORK)
     before = account(client)
-    assert before["permissions"] == {"calendar": True, "gmail": False}
+    assert before["permissions"] == {"calendar": True, "gmail": False, "gmail_write": False}
     r = client.post("/api/accounts/google/connect", json={"label": "work", "permissions": ["gmail"]})
     q = {k: v[0] for k, v in parse_qs(urlsplit(r.json()["authorization_url"]).query).items()}
     assert q["scope"] == GMAIL  # only the new permission is requested
     assert q["include_granted_scopes"] == "true" and q["login_hint"] == WORK
     state, code = google.authorize(r.json()["authorization_url"], WORK)
     cb = client.get("/api/accounts/google/callback", params={"state": state, "code": code})
-    assert cb.status_code == 200 and "Calendar, Gmail" in cb.text and "send, change or delete" in cb.text
+    assert cb.status_code == 200 and "Calendar (read-only), Gmail (read-only)" in cb.text and "send, change or delete" in cb.text
     after = account(client)
     assert after["id"] == before["id"] and after["status"] == "connected" and after["timezone"] == "Asia/Kolkata"
-    assert after["permissions"] == {"calendar": True, "gmail": True}
+    assert after["permissions"] == {"calendar": True, "gmail": True, "gmail_write": False}
     assert sorted(after["scopes"]) == sorted([READONLY, GMAIL])
     assert client.get("/api/calendar/work/today").status_code == 200  # calendar still works
     assert client.get("/api/gmail/work/inbox").status_code == 200
@@ -161,7 +161,7 @@ def test_never_requests_modify_or_send_scopes(client, google):
 def test_gmail_only_first_connection(client, google):
     _flow(client, google, WORK, permissions=("gmail",))
     acc = account(client)
-    assert acc["email"] == WORK and acc["permissions"] == {"calendar": False, "gmail": True}
+    assert acc["email"] == WORK and acc["permissions"] == {"calendar": False, "gmail": True, "gmail_write": False}
     assert client.get("/api/gmail/work/unread").status_code == 200
     r = client.get("/api/calendar/work/today")
     assert r.status_code == 409 and "permissions=calendar" in r.json()["detail"]["message"]
@@ -173,7 +173,7 @@ def test_denied_gmail_keeps_calendar_and_does_not_revoke(client, google):
     cb = _flow(client, google, WORK, permissions=("gmail",), expect=400)
     assert "Gmail" in cb.text
     acc = account(client)
-    assert acc["status"] == "connected" and acc["permissions"] == {"calendar": True, "gmail": False}
+    assert acc["status"] == "connected" and acc["permissions"] == {"calendar": True, "gmail": False, "gmail_write": False}
     assert google.revoked == []  # revoking would also have removed calendar access
     assert client.get("/api/calendar/work/today").status_code == 200
     r = client.get("/api/gmail/work/inbox")
@@ -193,7 +193,7 @@ def test_gmail_before_permission_is_explained(client, google):
 def test_disable_gmail_locally_keeps_calendar(client, google):
     connect_both(client, google)
     r = client.post("/api/accounts/work/permissions/gmail/disconnect")
-    assert r.status_code == 200 and r.json()["account"]["permissions"] == {"calendar": True, "gmail": False}
+    assert r.status_code == 200 and r.json()["account"]["permissions"] == {"calendar": True, "gmail": False, "gmail_write": False}
     assert "myaccount.google.com/permissions" in r.json()["note"]
     assert client.get("/api/gmail/work/inbox").status_code == 409
     assert client.get("/api/calendar/work/today").status_code == 200
@@ -372,7 +372,10 @@ def test_only_reads_reach_google_and_no_write_routes(client, google):
     no_writes(google)
     gmail_routes = {(m, p) for p, ops in client.get("/openapi.json").json()["paths"].items() if p.startswith("/api/gmail")
                     for m in ops}  # fmt: skip
-    assert gmail_routes and {m for m, _ in gmail_routes} == {"get"}
+    # Phase 9.1: exactly two non-GET Gmail routes, and neither sends: one creates a draft, the other
+    # only prepares an approval. There is no route that calls Gmail's send.
+    assert gmail_routes and {(m, p) for m, p in gmail_routes if m != "get"} == {
+        ("post", "/api/gmail/{account}/drafts"), ("post", "/api/gmail/{account}/drafts/{draft_id}/send")}
 
 
 def test_gmail_service_has_no_write_methods():

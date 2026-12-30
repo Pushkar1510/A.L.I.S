@@ -35,6 +35,10 @@ class Intent(StrEnum):
     # Phase 7: reading Gmail (read-only), and changing it (always refused in code).
     QUERY_EMAIL = "query_email"
     MODIFY_EMAIL = "modify_email"
+    # Phase 9.1: the Gmail draft made in this conversation. Showing it reads; "send" only prepares
+    # an approval (chat can never approve or send).
+    SHOW_DRAFT = "show_draft"
+    SEND_DRAFT = "send_draft"
 
 
 # Intents that change stored data.
@@ -62,6 +66,13 @@ _RULES: list[tuple[Intent, re.Pattern[str]]] = [
         re.I,
     )),
     (Intent.CREATE_REMINDER, re.compile(rf"\bremind\s+me\b|\b(?:set|create|add|make)\b{_S}\b(?:reminder|alarm)\b", re.I)),
+    # The whole message must be the request: a pasted email that says "send this email" doesn't match.
+    (Intent.SEND_DRAFT, re.compile(
+        r"^\s*(?:ok(?:ay)?[,.]?\s+|please\s+|now\s+)?(?:go\s+ahead\s+and\s+)?send\s+(?:this|that|the|my)\s+"
+        r"(?:e-?mail|draft|message)(?:\s+(?:now|please|for\s+approval))?\s*[.!]?\s*$", re.I)),
+    (Intent.SHOW_DRAFT, re.compile(
+        r"^\s*(?:please\s+)?(?:show|view|see|open|display|read)\s+(?:me\s+)?(?:the|that|my|this)\s+(?:e-?mail\s+)?draft\b[^.?!\n]*[.?!]?\s*$",
+        re.I)),
     # Changing the mailbox: always refused (read-only). Not when it's about a task/reminder/draft.
     (Intent.MODIFY_EMAIL, re.compile(
         r"^(?!.*\b(?:tasks?|to-?dos?|reminders?|draft|drafting|compose|write)\b)(?:.*?)"
