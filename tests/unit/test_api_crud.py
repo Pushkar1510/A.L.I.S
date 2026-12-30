@@ -9,6 +9,15 @@ from app.main import create_app
 from .conftest import NOW, ScriptedLLM
 
 
+
+def approve_and_run(client, approval):
+    aid = approval["id"]
+    r = client.post(f"/api/approvals/{aid}/approve", json={"payload_hash": approval["payload_hash"], "confirm": True})
+    assert r.status_code == 200 and r.json()["status"] == "approved", r.text
+    r = client.post(f"/api/approvals/{aid}/execute", json={"confirm": True})
+    assert r.status_code == 200 and r.json()["status"] == "executed", r.text
+    return r.json()
+
 @pytest.fixture
 def client():
     with TestClient(create_app(llm=ScriptedLLM(), clock=fixed_clock(NOW))) as c:
@@ -38,7 +47,11 @@ def test_task_crud_lifecycle(client):
     r = client.post(f"/api/tasks/{tid}/complete")
     assert r.json()["task"]["status"] == "completed" and r.json()["task"]["completed_at"]
     assert client.post(f"/api/tasks/{tid}/complete").status_code == 409
-    assert client.delete(f"/api/tasks/{tid}").status_code == 200
+    # Phase 8: deleting needs an explicit approval; the DELETE only prepares it.
+    prep = client.delete(f"/api/tasks/{tid}")
+    assert prep.status_code == 202 and prep.json()["status"] == "pending"
+    assert client.get(f"/api/tasks/{tid}").status_code == 200  # nothing deleted yet
+    approve_and_run(client, prep.json())
     r = client.get(f"/api/tasks/{tid}")
     assert r.status_code == 404 and r.json()["status"] == "error"
 
@@ -113,7 +126,10 @@ def test_reminder_crud(client):
     assert client.post(f"/api/reminders/{rid}/cancel").json()["reminder"]["status"] == "cancelled"
     assert client.get("/api/reminders").json() == []
     assert len(client.get("/api/reminders", params={"upcoming": "false"}).json()) == 1
-    assert client.delete(f"/api/reminders/{rid}").status_code == 200
+    prep = client.delete(f"/api/reminders/{rid}")
+    assert prep.status_code == 202 and prep.json()["status"] == "pending"
+    assert client.get(f"/api/reminders/{rid}").status_code == 200  # nothing deleted yet
+    approve_and_run(client, prep.json())
     assert client.get(f"/api/reminders/{rid}").status_code == 404
 
 

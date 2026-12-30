@@ -40,6 +40,26 @@ class Settings(BaseSettings):
     # How long a proposal awaiting clarification stays answerable.
     pending_ttl_minutes: float = Field(default=15, gt=0)
 
+    # Phase 8: approvals. How long a prepared action stays approvable, and actions that are never
+    # allowed (e.g. ["email.*", "calendar.cancel_event"]). Configuration can only make policy stricter.
+    approval_ttl_minutes: float = Field(default=15, gt=0, le=24 * 60)
+    prohibited_actions: list[str] = []
+    # Phase 8.2: how often overdue approvals are expired and final payloads redacted (seconds).
+    approval_sweep_seconds: float = Field(default=300, gt=0, le=24 * 3600)
+
+    # Phase 8.1: the only Host names (and Origin hosts) the local server answers, and the only
+    # client addresses it serves. Anything else (e.g. a DNS-rebinding hostname) is refused.
+    trusted_hosts: list[str] = ["127.0.0.1", "localhost", "[::1]"]
+    trusted_clients: list[str] = ["127.0.0.1", "::1"]
+
+    @field_validator("trusted_hosts", "trusted_clients")
+    @classmethod
+    def no_wildcards(cls, v: list[str]) -> list[str]:
+        v = [h.strip().lower() for h in v if h.strip()]
+        if not v or any(h in ("*", "0.0.0.0", "::") or "*" in h for h in v):
+            raise ValueError("Wildcard hosts are not allowed; ALIS is local-only.")
+        return v
+
     @field_validator("timezone")
     @classmethod
     def valid_timezone(cls, v: str) -> str:

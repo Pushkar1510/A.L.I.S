@@ -13,3 +13,7 @@ class ConflictError(Exception):
 
 class InvalidOperationError(ValueError):
     """The arguments are invalid (422)."""
+
+
+class PermissionDenied(Exception):
+    """The action is not permitted by policy, or its approval is missing or invalid (403)."""

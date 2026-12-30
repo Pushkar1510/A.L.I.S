@@ -4,6 +4,7 @@ Prerequisites: OAuth configured in .env and the work account connected (see READ
 your work account"). Uses the real database and token store. Never writes to Google.
 
     uv run pytest -m google -s
+    ALIS_LIVE_DATABASE_URL=sqlite:////tmp/alis-copy.db uv run pytest -m google -s   # against a copy
 """
 
 import pytest
@@ -18,14 +19,21 @@ pytestmark = pytest.mark.google
 def client():
     import os
 
-    os.environ.pop("ALIS_DATABASE_URL", None)  # use the real database, not the test one
+    # The real database, unless ALIS_LIVE_DATABASE_URL points at a copy (e.g. to avoid migrating it).
+    live = os.environ.get("ALIS_LIVE_DATABASE_URL")
+    if live:
+        os.environ["ALIS_DATABASE_URL"] = live
+    else:
+        os.environ.pop("ALIS_DATABASE_URL", None)
     from app.core.config import Settings, get_settings
 
     Settings.model_config["env_file"] = ".env"
     get_settings.cache_clear()
     from tests.unit.conftest import ScriptedLLM
 
-    with TestClient(create_app(llm=ScriptedLLM(), scheduler_enabled=False)) as c:
+    # Production request guard (Phase 8.1): connect as a real local client on 127.0.0.1.
+    app = create_app(llm=ScriptedLLM(), scheduler_enabled=False)
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as c:
         accounts = [a for a in c.get("/api/accounts").json() if a["label"] == "work"]
         if not accounts or accounts[0]["status"] != "connected":
             pytest.skip("No connected work account; connect it first (README).")

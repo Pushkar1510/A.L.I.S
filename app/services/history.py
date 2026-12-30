@@ -15,6 +15,7 @@ operation undone, all in one transaction. If the transaction fails, nothing is m
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, time
 from typing import Any
 
@@ -22,10 +23,28 @@ from sqlalchemy import Date, Time, select
 from sqlalchemy.orm import Session
 
 from app.db.base import UTCDateTime, utcnow
-from app.db.models import Operation, Reminder, Task
+from app.db.models import AuditEvent, Operation, Reminder, Task
 from app.services.errors import ConflictError, NotFoundError
 
 MODELS: dict[str, type[Task] | type[Reminder]] = {"task": Task, "reminder": Reminder}
+
+# Phase 8.2: set by ApprovalController.auto() around an automatic local action. When present, the
+# "auto_executed" audit event is written in the SAME transaction as the change and its operation
+# row, so the three commit or roll back together.
+AUTO_AUDIT: ContextVar[dict[str, Any] | None] = ContextVar("alis_auto_audit", default=None)
+
+
+def _audit_in_tx(session: Session, op: Operation, kind: str) -> None:
+    info = AUTO_AUDIT.get()
+    if info is None:
+        return
+    session.add(AuditEvent(
+        owner_id=op.owner_id, event="auto_executed", action_type=info["action"], policy="auto",
+        conversation_id=info.get("conversation_id"), created_at=utcnow(),
+        details={"operation_id": op.id, "entity": op.entity_type, "entity_id": op.entity_id, "change": kind,
+                 "undoable": kind != "undo"},
+    ))  # fmt: skip
+    info["audited"] = info.get("audited", 0) + 1
 _VOLATILE = {"updated_at"}
 
 
@@ -88,6 +107,7 @@ def record(
     )
     session.add(op)
     session.flush()
+    _audit_in_tx(session, op, action)
     return op
 
 
@@ -132,6 +152,7 @@ def undo(session: Session, owner_id: str, op: Operation) -> Operation:
             apply_snapshot(current, op.before or {})
     op.undone_at = utcnow()
     session.flush()
+    _audit_in_tx(session, op, "undo")
     return op
 
 

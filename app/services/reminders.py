@@ -271,15 +271,19 @@ class ReminderService:
 
     def delete(self, reminder_id: int, conversation_id: str | None = None) -> ReminderResult:
         with self.db.session() as s:
-            rem = self._get(s, reminder_id)
-            self._busy(rem)
-            before = history.snapshot(rem)
-            out = ReminderOut.model_validate(rem)
-            s.delete(rem)
-            op = history.record(
-                s, owner_id=self.owner, entity=rem, entity_type="reminder", action="delete",
-                before=before, conversation_id=conversation_id,
-            )  # fmt: skip
-            result = ReminderResult(out, op.id)
+            result = self.delete_in(s, reminder_id, conversation_id)
         self.changed()
         return result
+
+    def delete_in(self, s: Session, reminder_id: int, conversation_id: str | None = None) -> ReminderResult:
+        """Delete inside the caller's transaction (the caller wakes the scheduler after commit)."""
+        rem = self._get(s, reminder_id)
+        self._busy(rem)
+        before = history.snapshot(rem)
+        out = ReminderOut.model_validate(rem)
+        s.delete(rem)
+        op = history.record(
+            s, owner_id=self.owner, entity=rem, entity_type="reminder", action="delete",
+            before=before, conversation_id=conversation_id,
+        )  # fmt: skip
+        return ReminderResult(out, op.id)

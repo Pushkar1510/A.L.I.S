@@ -6,8 +6,10 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 
-from app.api.routes.deps import get_services
+from app.api.routes.deps import gated, get_services
 from app.db.models import TaskPriority, TaskStatus
+from app.security.policy import ActionType
+from app.services.approvals import ApprovalOut
 from app.services.container import Services
 from app.services.schemas import ReminderOut, TaskCreate, TaskFilter, TaskOut, TaskUpdate
 
@@ -41,7 +43,7 @@ def list_tasks(
 
 @router.post("/tasks", response_model=TaskChange, status_code=201)
 def create_task(body: TaskCreate, svc: Svc, response: Response):
-    r = svc.tasks.create(body)
+    r = gated(svc, ActionType.TASK_CREATE, lambda: svc.tasks.create(body))
     if not r.created:
         response.status_code = 200  # duplicate request_id: the original task, unchanged
     return TaskChange(task=r.task, operation_id=r.operation_id)
@@ -54,32 +56,32 @@ def get_task(task_id: int, svc: Svc):
 
 @router.patch("/tasks/{task_id}", response_model=TaskChange)
 def update_task(task_id: int, body: TaskUpdate, svc: Svc):
-    r = svc.tasks.update(task_id, body)
+    r = gated(svc, ActionType.TASK_EDIT, lambda: svc.tasks.update(task_id, body))
     return TaskChange(task=r.task, operation_id=r.operation_id)
 
 
 @router.put("/tasks/{task_id}/priority", response_model=TaskChange)
 def set_priority(task_id: int, body: PriorityBody, svc: Svc):
-    r = svc.tasks.set_priority(task_id, body.priority)
+    r = gated(svc, ActionType.TASK_EDIT, lambda: svc.tasks.set_priority(task_id, body.priority))
     return TaskChange(task=r.task, operation_id=r.operation_id)
 
 
 @router.post("/tasks/{task_id}/complete", response_model=TaskChange)
 def complete_task(task_id: int, svc: Svc):
-    r = svc.tasks.complete(task_id)
+    r = gated(svc, ActionType.TASK_COMPLETE, lambda: svc.tasks.complete(task_id))
     return TaskChange(task=r.task, operation_id=r.operation_id)
 
 
 @router.post("/tasks/{task_id}/cancel", response_model=TaskChange)
 def cancel_task(task_id: int, svc: Svc):
-    r = svc.tasks.cancel(task_id)
+    r = gated(svc, ActionType.TASK_CANCEL, lambda: svc.tasks.cancel(task_id))
     return TaskChange(task=r.task, operation_id=r.operation_id)
 
 
-@router.delete("/tasks/{task_id}", response_model=TaskChange)
+@router.delete("/tasks/{task_id}", response_model=ApprovalOut, status_code=202)
 def delete_task(task_id: int, svc: Svc):
-    r = svc.tasks.delete(task_id)
-    return TaskChange(task=r.task, operation_id=r.operation_id)
+    """Deleting needs an explicit approval: this only prepares it (see /api/approvals)."""
+    return svc.approvals.propose(ActionType.TASK_DELETE, {"task_id": task_id})
 
 
 class Upcoming(BaseModel):

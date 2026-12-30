@@ -83,6 +83,8 @@ class ActionProposal(BaseModel):
     target_id: int | None = None
     target_options: list[TargetOption] = Field(default_factory=list)
     awaiting_confirmation: bool = False  # e.g. delete: waits for an explicit "yes"
+    # Phase 8: the approval request prepared for this confirmation (set by application code only).
+    approval_id: str | None = Field(default=None, pattern=r"^[0-9a-f-]{36}$")
     snooze_minutes: int | None = Field(default=None, ge=1, le=7 * 24 * 60)  # only ever from the user's words
 
     def has_changes(self) -> bool:

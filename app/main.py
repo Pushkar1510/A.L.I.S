@@ -1,17 +1,22 @@
 """ALIS FastAPI application."""
 
+import asyncio
+import contextlib
+import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.agent.assistant import Assistant
 from app.agent.llm import LLMClient, OllamaClient
+from app.api.guard import LocalRequestGuard
 import httpx
 
-from app.api.routes import accounts, calendar, chat, conversations, gmail, operations, reminders, scheduler, tasks
+from app.api.routes import accounts, approvals, calendar, chat, conversations, gmail, operations, reminders, scheduler, tasks
 from app.core.clock import Clock, system_clock
 from app.core import logging_safety
 from app.core.config import get_settings
@@ -25,13 +30,36 @@ from app.integrations.google.errors import (
     ReadOnlyViolation,
 )
 from app.integrations.google.tokens import TokenStore, make_token_store
+from app.security.keys import ApprovalKeyError
 from app.services.accounts import AccountService
 from app.services.calendar import CalendarService
 from app.services.gmail import GmailService
 from app.scheduler.notifier import Notifier, NotifySendNotifier
 from app.scheduler.scheduler import ReminderScheduler, SchedulerConfig
 from app.services.container import Services
-from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
+from app.services.errors import ConflictError, InvalidOperationError, NotFoundError, PermissionDenied
+
+
+def _approvals_startup(ctl) -> None:
+    """Never retry interrupted actions (they become outcome_unknown), then expire/redact. A key
+    problem disables approvals only; the rest of ALIS starts normally."""
+    try:
+        ctl.recover()
+        ctl.sweep()
+    except ApprovalKeyError as exc:
+        logging.getLogger("app.approvals").warning("Approvals disabled: %s", exc)
+
+
+async def _sweep_forever(ctl, every: float) -> None:
+    log = logging.getLogger("app.approvals")
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await run_in_threadpool(ctl.sweep)
+        except ApprovalKeyError as exc:
+            log.warning("Approval sweep skipped: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - keep sweeping; logged by class only
+            log.warning("Approval sweep failed (%s)", type(exc).__name__)
 
 
 def _notifications_ready(sched: ReminderScheduler | None):
@@ -57,6 +85,7 @@ def create_app(
         services = Services.build(
             db, app_clock, settings.timezone, pending_ttl=timedelta(minutes=settings.pending_ttl_minutes)
         )
+        _approvals_startup(services.approvals)
         app.state.llm = llm or OllamaClient(settings)
         app.state.services = services
         app.state.scheduler = None
@@ -72,6 +101,7 @@ def create_app(
         app.state.google = google
         app.state.calendar = CalendarService(google, app_clock, settings.timezone, settings)
         app.state.gmail = GmailService(google, app_clock, settings.timezone, settings)  # Phase 7: read-only
+        sweeper = asyncio.create_task(_sweep_forever(services.approvals, settings.approval_sweep_seconds))
         if run_scheduler:
             sched = ReminderScheduler(
                 db, app_clock, notifier or NotifySendNotifier(timeout=settings.notification_timeout_seconds),
@@ -94,6 +124,9 @@ def create_app(
         try:
             yield
         finally:
+            sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweeper
             if app.state.scheduler is not None:
                 services.reminders.on_change = None
                 await app.state.scheduler.stop()
@@ -102,7 +135,9 @@ def create_app(
         if database is None:
             db.dispose()
 
-    app = FastAPI(title=settings.app_name, version="0.7.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.8.2", lifespan=lifespan)
+    # Phase 8.1: Host (DNS rebinding), client address and cross-site checks before any route.
+    app.add_middleware(LocalRequestGuard, trusted_hosts=settings.trusted_hosts, trusted_clients=settings.trusted_clients)
 
     def error(status: int, detail) -> JSONResponse:
         return JSONResponse(status_code=status, content={"status": "error", "detail": detail})
@@ -127,6 +162,14 @@ def create_app(
     @app.exception_handler(InvalidOperationError)
     async def invalid(_: Request, exc: InvalidOperationError) -> JSONResponse:
         return error(422, str(exc))
+
+    @app.exception_handler(ApprovalKeyError)
+    async def approval_key(_: Request, exc: ApprovalKeyError) -> JSONResponse:
+        return error(503, f"Approvals are unavailable: {exc}")
+
+    @app.exception_handler(PermissionDenied)
+    async def denied(_: Request, exc: PermissionDenied) -> JSONResponse:
+        return error(403, str(exc))
 
     @app.exception_handler(GoogleNotConfigured)
     async def google_not_configured(_: Request, exc: GoogleNotConfigured) -> JSONResponse:
@@ -169,6 +212,8 @@ def create_app(
     app.include_router(accounts.router)
     app.include_router(calendar.router)
     app.include_router(gmail.router)
+    app.include_router(approvals.router)
+    app.include_router(approvals.page_router)
     return app
 
 

@@ -52,8 +52,12 @@ ReminderScheduler (app/scheduler/)  asyncio task in the same process
   parameterises every query.
 - **Local data changes happen straight away and can be undone.** A complete, valid request to
   create, update, complete or cancel a task, or to create or change a reminder, is executed
-  immediately and written to the history. **Deleting a task always asks for a "yes" first.**
+  immediately and written to the history. **Deleting a task or reminder always needs an explicit
+  approval** (Phase 8, see [Approvals and permissions](#approvals-and-permissions)).
   Email requests and requests to create calendar events remain proposals only.
+- **One controller authorises every action** (`app/services/approvals.py`, Phase 8). Each action
+  has a fixed policy in `app/security/policy.py`; chat and REST changes pass its gate, and
+  anything that needs confirmation runs only after the exact payload is approved.
 - **ALIS never guesses which task you mean.** It acts on its own only when exactly one record
   contains every word you used. Several matches, or a partial match, produce a numbered list
   to choose from.
@@ -140,7 +144,22 @@ uv run alembic upgrade head                                   # apply migrations
 uv run alembic current                                        # show current revision
 uv run alembic check                                          # models vs schema drift
 uv run alembic revision --autogenerate -m "describe change"   # after changing app/db/models.py
-uv run alembic downgrade -1                                   # roll back one revision
+```
+
+**Backups.** Before applying pending migrations to an existing SQLite file, ALIS saves a
+consistent copy to `<database dir>/backups/<name>-auto-<label>-<time>.db` (mode 0600). It uses the
+SQLite backup API (WAL-safe), writes a self-contained file, and checks it with `integrity_check`
+and `foreign_key_check` before keeping it; if that fails, the migration is not run. Only `-auto-`
+backups are rotated (by age, newest 5 valid kept); manual and invalid files are never deleted. To make one by hand
+while the server is stopped: `sqlite3 data/alis.db ".backup data/backups/alis-manual.db"`.
+
+**Downgrades destroy data.** Downgrading below 0005 removes the outcome, idempotency and key-id
+columns, and below 0004 drops the approval requests *and the whole audit history*. ALIS never
+downgrades on its own, and migrations 0004, 0005 and 0006 refuse to downgrade unless you opt in:
+
+```bash
+cp data/alis.db data/alis-before-downgrade.db                        # back up first
+ALIS_ALLOW_DESTRUCTIVE_DOWNGRADE=1 uv run alembic downgrade 0004
 ```
 
 Alembic uses `ALIS_DATABASE_URL`, so prefix a command to point it at another database,
@@ -189,7 +208,7 @@ curl -s -X PATCH localhost:8000/api/tasks/1 -H 'content-type: application/json' 
 curl -s -X PUT localhost:8000/api/tasks/1/priority -H 'content-type: application/json' -d '{"priority": "urgent"}'
 curl -s -X POST localhost:8000/api/tasks/1/complete
 curl -s -X POST localhost:8000/api/tasks/1/cancel
-curl -s -X DELETE localhost:8000/api/tasks/1
+curl -s -X DELETE localhost:8000/api/tasks/1   # 202: prepares a deletion approval (see Approvals)
 ```
 
 ### Reminders
@@ -651,6 +670,225 @@ text, with scripts, styles and images (so no remote images or tracking pixels) r
 | 409 `permission_missing` | Gmail not granted, or disabled in ALIS | Use the `connect_hint` from `/api/gmail/work/status` |
 | `insufficientPermissions` | The token predates the Gmail grant | Reconnect with `permissions=gmail` |
 
+## Approvals and permissions
+
+Phase 8 adds a central approval and permission controller (`app/services/approvals.py`). It's
+the one place that decides whether an action may run. The policy for each action is fixed in
+code (`app/security/policy.py`). Neither the model nor any email, event or document text can
+change it.
+
+### Action classification
+
+| Policy | Actions | Behaviour |
+|---|---|---|
+| Automatic (local, reversible) | create/edit/complete/cancel task; create/edit/snooze/dismiss/cancel reminder; undo | Run at once through the gate, audited, with undo |
+| Explicit confirmation | delete task, delete reminder; send/reply/forward email; create/modify/cancel calendar event; accept/decline invitation; delete external data | Prepared as an approval request; run only after you approve the exact payload and then execute it |
+| Read-only | read/search Gmail, read/search Calendar, availability, briefings, reading tasks | No approval; nothing changes |
+| Prohibited | changing a policy, granting an approval as an action, modifying the audit trail; anything in `ALIS_PROHIBITED_ACTIONS`; any unknown action | Never runs |
+
+`ALIS_PROHIBITED_ACTIONS` (a JSON list such as `["email.*", "calendar.cancel_event"]`) can only make
+policy stricter. `GET /api/approvals/policies` lists every action and its current decision.
+
+### Approval lifecycle
+
+```
+propose -> pending -> approve(payload_hash) -> approved -> execute -> executing -> executed | failed
+              |                                   |                                |
+              +-> rejected / cancelled / expired   +-> cancelled / expired          +-> outcome_unknown
+                                                                                          | resolve / reconcile
+                                                                                          +-> executed | failed
+```
+
+1. **Propose:** `POST /api/approvals`. ALIS validates the payload against a strict model (unknown
+   fields are rejected) and adds the facts it knows: the sender address, and a snapshot of the
+   task or reminder being deleted. It stores the request and runs nothing.
+2. **Review:** `GET /api/approvals/{id}`, or the page at `/approvals/{id}`. These show the action,
+   the account, the complete message (all recipients and the full body) or the event changes,
+   whether it's reversible, when it expires, and the `payload_hash`.
+3. **Approve:** `POST /api/approvals/{id}/approve` with `{"payload_hash": "...", "confirm": true}`.
+   This is a separate call from execution and runs nothing.
+4. **Execute:** `POST /api/approvals/{id}/execute` with `{"confirm": true}`. It runs once and
+   records `executed` with its result, `failed` when the action **definitely** did not happen,
+   or `outcome_unknown` when ALIS can't tell (see below). A failure is never reported as success.
+5. **Reject or cancel:** `/reject` (pending) and `/cancel` (pending or approved). Neither
+   changes anything.
+
+Other endpoints: `GET /api/approvals` (pending and outcome-unknown), `/api/approvals/history`,
+`/api/approvals/audit`, `GET /api/approvals/key/status`, and for unknown outcomes
+`POST /api/approvals/{id}/resolve` (`{"outcome": "happened" | "did_not_happen", "confirm": true}`)
+and `POST /api/approvals/{id}/reconcile` (`{"confirm": true}`).
+
+### Execution outcomes and crash recovery (Phase 8.2)
+
+- **Local deletions** (task, reminder) run in **one database transaction**: the claim, the
+  snapshot check, the delete, its undo record, the final status and the audit event commit or
+  roll back together. A crash at any point leaves the resource, the undo history and the approval
+  exactly as they were before, and the approval can simply be executed again.
+- **External actions** commit `executing` before the executor runs. An executor raises
+  `ExecutionFailed` only when it knows nothing happened (`failed`, `may_have_happened: false`).
+  Any other error (timeout, connection reset), or a crash after the executor ran but before the
+  result was recorded, gives `outcome_unknown` with `may_have_happened: true`. At startup, a
+  request still `executing` becomes `outcome_unknown`.
+- `outcome_unknown` is **never retried automatically**, execute is refused, and an identical
+  request (same action, account and payload) can't be prepared again, **or executed even if it
+  was already approved**, until it's settled. This is checked inside the execution transaction and
+  enforced by a partial unique index (migration 0006), so it holds across concurrent calls and
+  restarts. You
+  check (for example your Sent folder) and record what really happened with *It happened* /
+  *It did not happen* on the review page, or `/resolve`. `/reconcile` asks the executor.
+- **Idempotency for future executors:** every request has a stable `idempotency_key`
+  (`alis-<approval id>`) passed to the executor. A real executor must make a repeat with the same
+  key harmless (Calendar: a client-chosen event id; Gmail: a deterministic `Message-ID` that
+  `reconcile` can look for in Sent). The simulated executor returns the key and reconciles as
+  `unknown`.
+
+### Approval key
+
+- `approval.key` (32 bytes) lives in `ALIS_TOKEN_DIR` (directory 0700, file 0600). It is opened
+  with `O_NOFOLLOW` and checked with `fstat`: a symlink, a non-regular file, another owner, any
+  group/other permission bits or a wrong size are refused. It's created atomically (temporary
+  file, then a hard link), so concurrent starts end up with one key.
+- ALIS **never silently replaces** the key. If it's missing while signed records exist, or it has
+  changed while open requests were signed with another key, every approval write is refused
+  (HTTP 503 "Approvals are unavailable: …", never showing the key), reads show
+  `integrity: "unverifiable"`, and the open requests are left untouched. Restoring the original
+  file restores everything.
+- To replace it deliberately (server stopped): `uv run python -m app.security.keytool reset --yes`.
+  The old file is kept as `approval.key.retired-xxxx`; pending and approved requests are cancelled
+  and executing ones become `outcome_unknown`. `keytool status` reports whether the key is usable and the database's migration revision; it is
+  strictly read-only (no migration, no backup, no key creation). A key that signed none of the
+  existing records, and wasn't set by an explicit reset, is reported as replaced outside ALIS.
+  Records from before 0005 show `integrity: "legacy"` (older format, unusable, not tampering);
+  their final payloads are still redacted by the sweep, without being re-signed.
+
+```bash
+A=$(curl -s -X DELETE localhost:8000/api/tasks/1)                        # prepare
+ID=$(echo "$A" | jq -r .id); H=$(echo "$A" | jq -r .payload_hash)
+curl -s -X POST localhost:8000/api/approvals/$ID/approve -H 'content-type: application/json' \
+  -d "{\"payload_hash\": \"$H\", \"confirm\": true}"
+curl -s -X POST localhost:8000/api/approvals/$ID/execute -H 'content-type: application/json' -d '{"confirm": true}'
+```
+
+In chat, "delete the report task" asks "Delete the task …? Reply yes or no." and prepares the
+approval at that moment. Your "yes", as the very next message in that conversation, approves
+exactly that request and runs it. "No", anything else, or the 15-minute expiry cancels it.
+Ordinary chat ("looks good", "approve <id>", "execute all pending") never approves anything.
+
+### Payload binding
+
+- `payload_hash` = SHA-256 of the canonical JSON (sorted keys, UTC times, lower-cased addresses)
+  of `{action, account id, payload, approval id, random nonce}`. Changing any recipient, the
+  subject, the body, an attachment hash, an event field, the account or the action type gives a
+  different hash. Because the id and nonce are included, a hash from one approval can't approve
+  another, even one with an identical payload.
+- Every approval record carries an HMAC-SHA256 signature (Phase 8.1) over **all** of its stored
+  fields: action, account, payload, payload hash, approval id, nonce, owner, conversation,
+  summary, reversible and external flags, status, version, timestamps, result and failure reason.
+  The key is a per-installation `approval.key` (0600) in `ALIS_TOKEN_DIR`, outside the repository
+  and the database. Only ALIS re-signs a record, and only as part of a legitimate state
+  transition. That transition is a conditional update on the previous status, version *and*
+  signature, so a valid signature is never applied to a record that was changed outside ALIS.
+- So a direct database change to any of those fields is detected, even when the payload hash is
+  recomputed. That includes forging `status = approved`, rewriting the summary shown on the review
+  page, moving a request to another conversation, or bumping its version. The integrity check
+  runs before ALIS acts on the stored status. An altered request is marked `failed`, audited as
+  `integrity_failed`, shown with `integrity: "invalid"`, and its review page has no controls.
+- **What this doesn't protect against:** a process running as your Linux user can read
+  `approval.key` and so sign anything. The signature detects tampering by anything that can
+  write the database but not read the key. It's no defence against your own account being
+  compromised.
+- Before approving and again before executing, ALIS checks the signature and the payload hash,
+  the expiry, the policy (so a newly prohibited action is stopped), and that the account is
+  still the same connected account.
+- A deletion also checks that the task or reminder is unchanged since it was reviewed.
+- Every status change is a conditional update (`WHERE status = … AND version = …`). Of several
+  concurrent approve or execute calls exactly one wins, so nothing runs twice and replays are
+  refused. A crash mid-execution is handled as described under *Execution outcomes*.
+- A task deletion's snapshot covers the task **and the reminders linked to it**; the check and the
+  delete happen in the same transaction, so a stale approval can't delete a modified resource.
+
+### Local API protection
+
+Phase 8.1 adds `app/api/guard.py`, a check that runs before every route, so a refused request
+never reaches code that reads or changes data:
+
+- **Client address:** only loopback clients (`ALIS_TRUSTED_CLIENTS`, default `127.0.0.1` and `::1`).
+- **Host header, on every request including GET:** it must name `127.0.0.1`, `localhost` or
+  `[::1]` (`ALIS_TRUSTED_HOSTS`), with any port. A DNS-rebinding page reaches ALIS under the
+  attacker's own hostname, so it's refused here. It can't read Gmail, Calendar or approvals,
+  and can't drive `/api/chat`.
+- **POST, PUT, PATCH and DELETE:** if present, `Sec-Fetch-Site` must be `same-origin` or `none`
+  (cross-site, and same-site such as another localhost port, are refused). If present, `Origin`
+  must be exactly ALIS's own origin (`http://<Host>`); `Origin: null` is refused. This covers
+  bodyless and form POSTs (undo, complete, cancel, dismiss, account disconnect), which browsers
+  send without a CORS preflight. ALIS doesn't rely on CORS for this.
+- **Missing Origin policy:** a request with neither `Origin` nor `Sec-Fetch-Site` is treated as a
+  non-browser local client (curl, scripts) and allowed. Modern browsers always send `Origin` on
+  cross-origin state-changing requests, and `Sec-Fetch-Site` on every request, so a web page
+  can't send one. Approval changes additionally require a JSON body.
+- The review page sends a nonce-based CSP, `X-Frame-Options: DENY`, `nosniff` and `no-store`.
+  Every `/api/` and `/approvals/` response also carries `Cache-Control: no-store` and
+  `Pragma: no-cache`, so approvals, message bodies and email content aren't kept in a browser cache.
+- Database errors are logged as a class only (for example `Database error: IntegrityError
+  (sqlite3.IntegrityError)`). The engine uses `hide_parameters=True`, so bound values such as
+  recipients, subjects, bodies or payloads never appear in logs or exception text.
+- Tests set `ALIS_TRUSTED_HOSTS` and `ALIS_TRUSTED_CLIENTS` to include Starlette's test names
+  (`testserver`, `testclient`). The production defaults never include them, and wildcards are
+  rejected.
+
+### Expiry
+
+Requests expire `ALIS_APPROVAL_TTL_MINUTES` after they're prepared (default 15). Expiry is
+checked on every read and call, and covers approved-but-not-executed requests too. A background
+sweep (at startup and every `ALIS_APPROVAL_SWEEP_SECONDS`, default 300) also expires requests
+nobody looks at again and redacts final payloads; the status and audit history are kept.
+
+### Audit history
+
+`audit_events` records each step: proposed, policy decision or denial, approval requested,
+granted, rejected, expired, cancelled, execution started, succeeded or failed, integrity failures,
+outcome unknown and resolved, key resets, and every automatic local change (`auto_executed`, with
+its operation id) or refused one (`auto_failed`). Each entry has the account id,
+conversation id and a UTC timestamp. It never contains tokens, passwords, email bodies or
+attachment contents.
+
+The table is append-only: the application has no update or delete path, and SQLite triggers
+reject `UPDATE` and `DELETE`. Undo writes new history and never touches the audit trail. Once a
+request is final, its email body and any calendar event description are replaced by a SHA-256.
+
+`auto_executed` is written **in the same transaction** as the change and its undo record: if the
+audit row can't be written, the change is rolled back and the request fails (503), so a success
+is never reported as a failure and nothing changes without an audit entry. `auto_failed` (for a
+change that did not happen) is best-effort and never masks the original error.
+
+### Undo behaviour
+
+Automatic local changes keep the existing undo (`/api/undo`, "undo" in chat). An approved
+deletion goes through the normal task or reminder service, so it's also undoable. External
+actions are marked `reversible: false`, because no genuine safe reversal exists for a sent email.
+
+### What is implemented, and what is reserved
+
+- **Implemented:** the registry, approvals with payload binding, expiry, concurrency protection,
+  the audit trail, the review page and API, and local deletions through approvals.
+- **Simulated:** every external action (send, reply, forward, every calendar change, external
+  delete) runs through a simulated executor. It returns `"simulated": true,
+  "external_call_made": false` and makes no network call.
+- **Why external writes stay disabled:** ALIS holds only `gmail.readonly` and `calendar.readonly`,
+  and the Google clients allow only reads. Real executors, and the write scopes they'd need, are
+  reserved for a later phase, after the approval flow has been used and reviewed.
+- **Not yet supported:** chat doesn't prepare email or calendar approvals; those are refused as
+  before, and approvals for them come from the API. There's no attachment upload: attachments
+  are referenced by id and SHA-256 only.
+
+### Testing approvals
+
+`uv run pytest tests/unit/test_approvals.py tests/unit/test_approval_reliability.py` covers policy, the lifecycle, tampering, wrong
+account or action, replay, concurrency (threads), forged ids, cross-site requests, prompt
+injection and chat bypass attempts, undo and the audit trail, plus (8.2) crash injection,
+outcome resolution, forced audit failures, key-file attacks, concurrent startup and the sweep. All of it runs against the fake
+Google API, and each test checks that no write request was made.
+
 ## Model benchmark
 
 See [benchmarks/REPORT.md](benchmarks/REPORT.md). `qwen3.5:4b` was selected for reliability,
@@ -673,6 +911,11 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
   such as "deck" for "presentation" aren't understood, so ALIS asks instead.
 - **Recurring tasks and reminders aren't supported.** "Snooze until 3 PM" isn't understood.
   Give a duration instead.
+- **External actions are simulated only.** Approving an email or calendar action records it
+  and returns a simulated result; nothing reaches Google. Chat can't prepare those approvals yet.
+- **Approval is local-only, with no login.** Browsers are kept out by the request guard (see
+  [Local API protection](#local-api-protection)), but any local process running as you can call
+  the API, and can read the approval key.
 - **Undo covers one change at a time** and only while it's still safely reversible. There's no
   redo.
 - **History context for ordinary chat** is the last 10 messages, with no summarisation.

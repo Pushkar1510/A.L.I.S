@@ -66,7 +66,8 @@ from app.nlu import email_replies as ER
 from app.nlu.email_query import parse_email_query
 from app.nlu.calendar_query import parse_calendar_query
 from app.nlu.replies import fmt_date, render
-from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
+from app.services.errors import ConflictError, InvalidOperationError, NotFoundError, PermissionDenied
+from app.security.policy import ActionType
 from app.services.matching import is_full_match
 from app.services.schemas import ReminderCreate, ReminderUpdate, TaskCreate, TaskFilter, TaskUpdate
 from app.services.reminders import DISMISSABLE, SNOOZABLE, UNSEEN
@@ -79,6 +80,15 @@ _EXECUTABLE = {
     Intent.CREATE_TASK, Intent.CREATE_REMINDER, Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK,
     Intent.DELETE_TASK, Intent.UPDATE_TASK, Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER,
     Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER,
+}  # fmt: skip
+# Which registered action each executable chat intent is; the controller decides if it may run.
+_INTENT_ACTIONS = {
+    Intent.CREATE_TASK: ActionType.TASK_CREATE, Intent.CREATE_REMINDER: ActionType.REMINDER_CREATE,
+    Intent.GET_TASK: ActionType.TASK_READ, Intent.COMPLETE_TASK: ActionType.TASK_COMPLETE,
+    Intent.CANCEL_TASK: ActionType.TASK_CANCEL, Intent.UPDATE_TASK: ActionType.TASK_EDIT,
+    Intent.DELETE_TASK: ActionType.TASK_DELETE, Intent.CANCEL_REMINDER: ActionType.REMINDER_CANCEL,
+    Intent.UPDATE_REMINDER: ActionType.REMINDER_EDIT, Intent.SNOOZE_REMINDER: ActionType.REMINDER_SNOOZE,
+    Intent.DISMISS_REMINDER: ActionType.REMINDER_DISMISS,
 }  # fmt: skip
 _TASK_TARGETS = {Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK, Intent.UPDATE_TASK}
 _EMAIL_CONTENT_MIN_CHARS = 200
@@ -210,6 +220,7 @@ class Assistant:
             # below, it is consumed now; it is re-stored only if it still needs an answer.
             self.store.clear(cid)
             if rule is None and is_cancel(message):
+                self._drop_approval(pending)
                 return AssistantReply("No problem, I've dropped that. Nothing was created.", pending.intent, cid)
             if rule is None and pending.intent == Intent.SUMMARIZE_EMAIL:
                 return await self._summarize(cid, message, pending.title)
@@ -218,6 +229,7 @@ class Assistant:
                     pending.awaiting_confirmation = False
                     return self._dispatch(cid, finalize(pending, now), now)
                 if is_no(message):
+                    self._drop_approval(pending)
                     return AssistantReply("Okay, I've left it as it is. Nothing was changed.", pending.intent, cid)
             if rule is None and looks_like_answer(message):
                 updated = apply_followup(pending, message, res, now)
@@ -226,6 +238,7 @@ class Assistant:
                         updated = self._after_followup(updated, now)
                     return self._dispatch(cid, updated, now)
             logger.info("Discarded pending %s proposal: next message was not an answer.", pending.intent)
+            self._drop_approval(pending)
             pending = None
 
         # Phase 7: email requests are handled in code, without the model choosing anything.
@@ -463,13 +476,66 @@ class Assistant:
     def _dispatch(self, cid: str, proposal: ActionProposal, now) -> AssistantReply:
         if proposal.status == "awaiting_clarification":
             self.store.set(cid, proposal, now)
+            if (proposal.intent == Intent.DELETE_TASK and proposal.awaiting_confirmation and proposal.target_id is not None
+                    and not proposal.missing_fields and self.services is not None):  # fmt: skip
+                # Deleting needs an approval: prepare it now, bound to this exact task as it is now.
+                try:
+                    a = self.services.approvals.propose(ActionType.TASK_DELETE, {"task_id": proposal.target_id}, conversation_id=cid)
+                except (NotFoundError, ConflictError, InvalidOperationError, PermissionDenied) as exc:
+                    self.store.clear(cid)
+                    return AssistantReply(f"{exc} Nothing was changed.", proposal.intent, cid)
+                self._drop_approval(proposal)
+                proposal.approval_id = a.id
+                self.store.set(cid, proposal, now)
             return AssistantReply(render(proposal, now.date()), proposal.intent, cid, proposal)
         self.store.clear(cid)
         if self.services is not None and proposal.intent in _EXECUTABLE and proposal.status == "proposed":
             return self._execute(cid, proposal, now)
         return AssistantReply(render(proposal, now.date()), proposal.intent, cid, proposal)
 
+    def _drop_approval(self, p: ActionProposal) -> None:
+        if p.approval_id and self.services is not None:
+            try:
+                self.services.approvals.cancel(p.approval_id, via="chat")
+            except (NotFoundError, ConflictError):
+                pass  # already expired, used or gone
+            p.approval_id = None
+
     def _execute(self, cid: str, p: ActionProposal, now: datetime) -> AssistantReply:
+        """Every chat-driven change goes through the approval controller's policy gate."""
+        if p.intent == Intent.DELETE_TASK:
+            return self._approved_delete(cid, p)
+        try:
+            with self.services.approvals.auto(_INTENT_ACTIONS[p.intent], cid) as rec:
+                reply = self._run_local(cid, p, now)
+                rec.operation_id = reply.operation_id
+                rec.details["outcome"] = p.status
+        except PermissionDenied as exc:
+            p.status = "failed"
+            return AssistantReply(f"{exc} Nothing was changed.", p.intent, cid, p)
+        return reply
+
+    def _approved_delete(self, cid: str, p: ActionProposal) -> AssistantReply:
+        """The user's "yes" to the confirmation question approves exactly the request prepared for it."""
+        A = self.services.approvals
+        p.status = "failed"
+        if not p.approval_id:
+            return AssistantReply("Deleting needs your confirmation first. Nothing was deleted.", p.intent, cid, p)
+        try:
+            a = A.get(p.approval_id)
+            if a.conversation_id != cid or a.action_type != ActionType.TASK_DELETE or a.payload.get("task_id") != p.target_id:
+                raise PermissionDenied("That confirmation belongs to a different request.")
+            A.approve(a.id, a.payload_hash, via="chat")
+            done = A.execute(a.id, via="chat")
+        except (PermissionDenied, ConflictError, NotFoundError) as exc:
+            return AssistantReply(f"{exc} Nothing was deleted.", p.intent, cid, p)
+        if done.status != "executed":
+            return AssistantReply(f"{done.failure_reason or 'That did not work.'} Nothing was deleted.", p.intent, cid, p)
+        title = done.payload["record"]["title"]
+        op = done.result.get("operation_id")
+        return self._done(cid, p, f"Deleted “{title}”. {R.UNDO_HINT}", {"approval_id": done.id, "task_id": p.target_id}, op)
+
+    def _run_local(self, cid: str, p: ActionProposal, now: datetime) -> AssistantReply:
         """Run a complete, validated proposal through the services. StorageError propagates (HTTP 503)."""
         S, today = self.services, now.date()
         try:
@@ -494,12 +560,10 @@ class Assistant:
                 text = R.task_line(t, today) + (f"\n{t.description}" if t.description else "")
                 return self._done(cid, p, text, {"task": t.model_dump(mode="json")}, None)
 
-            if p.intent in (Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK):
-                op = {Intent.COMPLETE_TASK: S.tasks.complete, Intent.CANCEL_TASK: S.tasks.cancel,
-                      Intent.DELETE_TASK: S.tasks.delete}[p.intent]  # fmt: skip
+            if p.intent in (Intent.COMPLETE_TASK, Intent.CANCEL_TASK):
+                op = {Intent.COMPLETE_TASK: S.tasks.complete, Intent.CANCEL_TASK: S.tasks.cancel}[p.intent]
                 r = op(p.target_id, conversation_id=cid)
-                verb = {Intent.COMPLETE_TASK: "Marked {} as completed.", Intent.CANCEL_TASK: "Cancelled {}.",
-                        Intent.DELETE_TASK: "Deleted {}."}[p.intent]  # fmt: skip
+                verb = {Intent.COMPLETE_TASK: "Marked {} as completed.", Intent.CANCEL_TASK: "Cancelled {}."}[p.intent]
                 text = f"{verb.format(f'“{r.task.title}”')} {R.UNDO_HINT}"
                 return self._done(cid, p, text, {"task": r.task.model_dump(mode="json")}, r.operation_id)
 
@@ -565,7 +629,11 @@ class Assistant:
 
     def _undo(self, cid: str) -> AssistantReply:
         try:
-            op = self.services.tasks.undo_last(cid)
+            with self.services.approvals.auto(ActionType.OPERATION_UNDO, cid) as rec:
+                op = self.services.tasks.undo_last(cid)
+                rec.operation_id = op.id
+        except PermissionDenied as exc:
+            return AssistantReply(f"{exc} Nothing was changed.", Intent.UNDO, cid)
         except NotFoundError:
             return AssistantReply("There's nothing to undo in this conversation.", Intent.UNDO, cid)
         except ConflictError as exc:

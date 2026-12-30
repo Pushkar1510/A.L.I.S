@@ -26,6 +26,7 @@ from sqlalchemy import (
     Text,
     Time,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -318,3 +319,98 @@ class ExternalAccount(Base):
         UniqueConstraint("owner_id", "provider", "label", name="uq_external_accounts_owner_provider_label"),
         Index("ix_external_accounts_owner_status", "owner_id", "status"),
     )
+
+
+# ------------------------------------------------------------------ Phase 8: approvals and audit
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    EXECUTING = "executing"
+    EXECUTED = "executed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    # Phase 8.2: an external action was started but whether it took effect can't be established
+    # (crash, timeout). Never retried automatically; the user resolves it after checking.
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+TERMINAL_APPROVAL_STATUSES = frozenset(
+    {ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED, ApprovalStatus.EXECUTED, ApprovalStatus.FAILED, ApprovalStatus.CANCELLED}
+)
+
+
+INFLIGHT_WHERE = "fingerprint IS NOT NULL AND status IN ('executing', 'outcome_unknown')"
+
+
+class ApprovalRequest(Base):
+    """One proposed action awaiting (or past) an explicit approval of its exact payload.
+
+    `payload_hash` is the SHA-256 of the canonical {action, account, payload, id, nonce};
+    `signature` is an HMAC over it with a key that is not in the database. Status changes are
+    conditional updates (`WHERE status = … AND version = …`), so only one caller can win a race.
+    Once the request reaches a final state, any email body is replaced by its SHA-256.
+    """
+
+    __tablename__ = "approval_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # random UUID4
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    conversation_id: Mapped[str | None] = mapped_column(ForeignKey("conversations.id", ondelete="SET NULL"), index=True)
+    action_type: Mapped[str] = mapped_column(String(48))
+    account_id: Mapped[str | None] = mapped_column(String(36))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    nonce: Mapped[str] = mapped_column(String(64))
+    signature: Mapped[str] = mapped_column(String(64))
+    summary: Mapped[str] = mapped_column(String(500))
+    reversible: Mapped[bool] = mapped_column(default=False)
+    external: Mapped[bool] = mapped_column(default=False)
+    status: Mapped[str] = mapped_column(String(16), default=ApprovalStatus.PENDING)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    executed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    failure_reason: Mapped[str | None] = mapped_column(String(500))
+    # Phase 8.2
+    idempotency_key: Mapped[str | None] = mapped_column(String(64))  # passed to (future) executors
+    fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)  # SHA-256 of action+account+payload
+    key_id: Mapped[str | None] = mapped_column(String(16))  # which approval key signed this record
+
+    __table_args__ = (
+        _check("status", ApprovalStatus),
+        Index("ix_approval_requests_owner_status", "owner_id", "status"),
+        # At most one in-flight (executing / outcome_unknown) request per identical action+account+payload:
+        # the database itself refuses a second one, across processes and restarts (Phase 8.3, H-1).
+        Index("uq_approval_requests_inflight_fingerprint", "owner_id", "fingerprint", unique=True,
+              sqlite_where=text(INFLIGHT_WHERE)),  # fmt: skip
+    )
+
+
+class AuditEvent(Base):
+    """Append-only audit trail. Database triggers reject UPDATE and DELETE on this table.
+
+    Holds no tokens, passwords, email bodies or attachment contents: only what happened, to
+    which action/account/conversation, and short non-sensitive details.
+    """
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    event: Mapped[str] = mapped_column(String(32))
+    action_type: Mapped[str] = mapped_column(String(64))
+    approval_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    account_id: Mapped[str | None] = mapped_column(String(36))
+    conversation_id: Mapped[str | None] = mapped_column(String(64))
+    policy: Mapped[str | None] = mapped_column(String(16))
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    __table_args__ = (Index("ix_audit_events_owner_created", "owner_id", "created_at"),)

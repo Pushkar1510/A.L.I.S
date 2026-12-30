@@ -149,16 +149,20 @@ class TaskService:
 
     def delete(self, task_id: int, conversation_id: str | None = None) -> TaskResult:
         with self.db.session() as s:
-            task = self._get(s, task_id)
-            before = history.snapshot(task)
-            before["_reminder_ids"] = [r.id for r in s.scalars(select(Reminder).where(Reminder.task_id == task.id))]
-            out = TaskOut.model_validate(task)
-            s.delete(task)
-            op = history.record(
-                s, owner_id=self.owner, entity=task, entity_type="task", action="delete",
-                before=before, conversation_id=conversation_id,
-            )  # fmt: skip
-            return TaskResult(out, op.id)
+            return self.delete_in(s, task_id, conversation_id)
+
+    def delete_in(self, s: Session, task_id: int, conversation_id: str | None = None) -> TaskResult:
+        """Delete inside the caller's transaction (used by approved deletions)."""
+        task = self._get(s, task_id)
+        before = history.snapshot(task)
+        before["_reminder_ids"] = [r.id for r in s.scalars(select(Reminder).where(Reminder.task_id == task.id))]
+        out = TaskOut.model_validate(task)
+        s.delete(task)
+        op = history.record(
+            s, owner_id=self.owner, entity=task, entity_type="task", action="delete",
+            before=before, conversation_id=conversation_id,
+        )  # fmt: skip
+        return TaskResult(out, op.id)
 
     # ------------------------------------------------------------------ undo
 

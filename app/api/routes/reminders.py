@@ -10,8 +10,10 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 
-from app.api.routes.deps import get_services
+from app.api.routes.deps import gated, get_services
 from app.db.models import ReminderStatus
+from app.security.policy import ActionType
+from app.services.approvals import ApprovalOut
 from app.services.container import Services
 from app.services.schemas import ReminderCreate, ReminderDeliveryOut, ReminderOut, ReminderUpdate, SnoozeRequest
 
@@ -67,7 +69,7 @@ def missed_reminders(svc: Svc, limit: Annotated[int, Query(ge=1, le=500)] = 100)
 
 @router.post("", response_model=ReminderChange, status_code=201)
 def create_reminder(body: ReminderCreate, svc: Svc, response: Response):
-    r = svc.reminders.create(body)
+    r = gated(svc, ActionType.REMINDER_CREATE, lambda: svc.reminders.create(body))
     if not r.created:
         response.status_code = 200
     return _change(r)
@@ -97,27 +99,27 @@ def reminder_deliveries(reminder_id: int, svc: Svc, limit: Annotated[int, Query(
 
 @router.post("/{reminder_id}/snooze", response_model=ReminderChange)
 def snooze_reminder(reminder_id: int, body: SnoozeRequest, svc: Svc):
-    return _change(svc.reminders.snooze(reminder_id, body.minutes))
+    return _change(gated(svc, ActionType.REMINDER_SNOOZE, lambda: svc.reminders.snooze(reminder_id, body.minutes)))
 
 
 @router.post("/{reminder_id}/dismiss", response_model=ReminderChange)
 def dismiss_reminder(reminder_id: int, svc: Svc):
-    return _change(svc.reminders.dismiss(reminder_id))
+    return _change(gated(svc, ActionType.REMINDER_DISMISS, lambda: svc.reminders.dismiss(reminder_id)))
 
 
 @router.patch("/{reminder_id}", response_model=ReminderChange)
 def update_reminder(reminder_id: int, body: ReminderUpdate, svc: Svc):
-    r = svc.reminders.update(reminder_id, body)
+    r = gated(svc, ActionType.REMINDER_EDIT, lambda: svc.reminders.update(reminder_id, body))
     return _change(r)
 
 
 @router.post("/{reminder_id}/cancel", response_model=ReminderChange)
 def cancel_reminder(reminder_id: int, svc: Svc):
-    r = svc.reminders.cancel(reminder_id)
+    r = gated(svc, ActionType.REMINDER_CANCEL, lambda: svc.reminders.cancel(reminder_id))
     return _change(r)
 
 
-@router.delete("/{reminder_id}", response_model=ReminderChange)
+@router.delete("/{reminder_id}", response_model=ApprovalOut, status_code=202)
 def delete_reminder(reminder_id: int, svc: Svc):
-    r = svc.reminders.delete(reminder_id)
-    return _change(r)
+    """Deleting needs an explicit approval: this only prepares it (see /api/approvals)."""
+    return svc.approvals.propose(ActionType.REMINDER_DELETE, {"reminder_id": reminder_id})

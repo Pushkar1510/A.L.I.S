@@ -12,12 +12,12 @@ from app.integrations.google.errors import GoogleError, OAuthFlowError
 from app.services.accounts import AccountOut
 from app.services.errors import ConflictError, InvalidOperationError
 
-LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}  # "testclient": Starlette's in-process test peer
-
-
 def local_only(request: Request) -> None:
-    host = request.client.host if request.client else None
-    if host not in LOOPBACK:
+    """Defence in depth: the LocalRequestGuard middleware already refuses non-loopback clients."""
+    from app.core.config import get_settings
+
+    host = (request.client.host if request.client else "") or ""
+    if host.lower() not in set(get_settings().trusted_clients):
         raise HTTPException(status_code=403, detail="Account management is only available from this computer.")
 
 
