@@ -35,6 +35,8 @@ def _due_at(task: Task) -> datetime | None:
 class TaskService:
     def __init__(self, db: Database, clock: Clock, default_timezone: str, owner_id: str = DEFAULT_OWNER):
         self.db, self.clock, self.tz, self.owner = db, clock, default_timezone, owner_id
+        # Called after an undo commits (undo can change reminders, so the scheduler re-reads them).
+        self.on_undo = None
 
     # ------------------------------------------------------------------ helpers
 
@@ -165,14 +167,22 @@ class TaskService:
             op = s.get(Operation, operation_id)
             if op is None:
                 raise NotFoundError(f"No operation with id {operation_id}.")
-            return history.undo(s, self.owner, op)
+            done = history.undo(s, self.owner, op)
+        self._undone()
+        return done
 
     def undo_last(self, conversation_id: str | None) -> Operation:
         with self.db.session() as s:
             op = history.last_undoable(s, self.owner, conversation_id)
             if op is None:
                 raise NotFoundError("There's nothing to undo.")
-            return history.undo(s, self.owner, op)
+            done = history.undo(s, self.owner, op)
+        self._undone()
+        return done
+
+    def _undone(self) -> None:
+        if self.on_undo is not None:
+            self.on_undo()
 
     def operations(self, limit: int = 50) -> list[Operation]:
         with self.db.session() as s:

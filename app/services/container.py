@@ -28,10 +28,13 @@ class Services:
         cls, db: Database, clock: Clock, timezone: str, pending_ttl: timedelta = timedelta(minutes=15),
         owner_id: str = DEFAULT_OWNER,
     ) -> Services:  # fmt: skip
+        reminders = ReminderService(db, clock, timezone, owner_id)
+        tasks = TaskService(db, clock, timezone, owner_id)
+        tasks.on_undo = reminders.changed  # an undo may restore or remove a reminder
         return cls(
             db=db,
-            tasks=TaskService(db, clock, timezone, owner_id),
-            reminders=ReminderService(db, clock, timezone, owner_id),
+            tasks=tasks,
+            reminders=reminders,
             conversations=ConversationService(db, clock, owner_id),
             pending=DbPendingStore(db, pending_ttl, owner_id),
             timezone=timezone,

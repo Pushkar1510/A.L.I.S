@@ -30,12 +30,14 @@ REQUIRED_FIELDS: dict[Intent, list[str]] = {
     Intent.UPDATE_TASK: ["target_id", "changes"],
     Intent.CANCEL_REMINDER: ["target_id"],
     Intent.UPDATE_REMINDER: ["target_id", "changes"],
+    Intent.SNOOZE_REMINDER: ["target_id", "snooze_minutes"],
+    Intent.DISMISS_REMINDER: ["target_id"],
 }
 
 # Intents that refer to an existing record rather than creating one.
 TARGETED_INTENTS = {
     Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK, Intent.UPDATE_TASK,
-    Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER,
+    Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER, Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER,
 }  # fmt: skip
 
 
@@ -81,6 +83,7 @@ class ActionProposal(BaseModel):
     target_id: int | None = None
     target_options: list[TargetOption] = Field(default_factory=list)
     awaiting_confirmation: bool = False  # e.g. delete: waits for an explicit "yes"
+    snooze_minutes: int | None = Field(default=None, ge=1, le=7 * 24 * 60)  # only ever from the user's words
 
     def has_changes(self) -> bool:
         return any(

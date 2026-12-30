@@ -20,6 +20,8 @@ _ACTION_WORDS = {
     Intent.DELETE_TASK: "deleting",
     Intent.UPDATE_REMINDER: "updating the reminder",
     Intent.CANCEL_REMINDER: "cancelling the reminder",
+    Intent.SNOOZE_REMINDER: "snoozing the reminder",
+    Intent.DISMISS_REMINDER: "dismissing the reminder",
 }
 
 _NOUN = {
@@ -77,6 +79,10 @@ def render(p: ActionProposal, today: date) -> str:
             return f"Delete the task {what}? Reply yes or no."
         return f"That message is long, so I'll check first: should I go ahead with {_ACTION_WORDS.get(p.intent, 'this')} {what}? Reply yes or no."
 
+    if "snooze_minutes" in p.missing_fields:
+        what = p.target_options[0].label if p.target_id is not None and p.target_options else "it"
+        return f"For how long should I snooze {what}? 5, 15 or 30 minutes, or another duration."
+
     if "changes" in p.missing_fields:
         return f"What would you like to change about {p.target_ref and f'“{p.target_ref}”' or 'it'}? (Due date, time, priority or name.)"
 
@@ -116,9 +122,13 @@ def render(p: ActionProposal, today: date) -> str:
 
 # ------------------------------------------------------------------ results of executed operations
 # These describe what the database actually committed. They never say a reminder was
-# delivered, shown or triggered: delivery does not exist yet.
+# delivered or shown: only the scheduler records that, after the notifier confirms it.
 
-NOT_DELIVERED = "I'll keep it on file, but I can't send notifications yet, so check your reminders list."
+NOT_DELIVERED = (
+    "I'll keep it on file, but I can't send notifications right now (the scheduler or desktop "
+    "notifications are unavailable), so check your reminders list."
+)
+WILL_NOTIFY = "You'll get a desktop notification at that time, as long as ALIS is running."
 UNDO_HINT = "Say “undo” to reverse that."
 
 
@@ -133,9 +143,22 @@ def task_line(t, today: date) -> str:
     return f"“{t.title}”{prio}{due}{status}"
 
 
+_STATUS_NOTE = {
+    "delivering": " (being shown now)",
+    "delivered": " (notification shown)",
+    "dismissed": " (dismissed)",
+    "cancelled": " (cancelled)",
+    "missed": " (missed: ALIS wasn't running in time)",
+    "failed": " (notification failed)",
+}
+
+
 def reminder_line(r, today: date) -> str:
     local = r.scheduled_local
-    return f"“{r.title}” on {fmt_date(local.date(), today)} at {fmt_time(local.time())}"
+    note = _STATUS_NOTE.get(str(r.status), "")
+    if str(r.status) == "pending" and getattr(r, "attempts", 0):
+        note = " (notification failed; retrying)"
+    return f"“{r.title}” on {fmt_date(local.date(), today)} at {fmt_time(local.time())}{note}"
 
 
 def task_list(tasks, today: date, label: str | None) -> str:
@@ -146,8 +169,16 @@ def task_list(tasks, today: date, label: str | None) -> str:
     return f"Here are your tasks{scope}:\n{lines}"
 
 
-def reminder_list(reminders, today: date) -> str:
+def reminder_list(reminders, today: date, label: str | None = None, notifications: bool = False) -> str:
+    if label == "missed":
+        if not reminders:
+            return "You haven't missed any reminders."
+        lines = "\n".join(f"{i}. {reminder_line(r, today)}" for i, r in enumerate(reminders, 1))
+        return f"Reminders that weren't shown to you:\n{lines}\n(Say “dismiss …” or “snooze … for 15 minutes”.)"
+    scope = f" for {label}" if label else ""
     if not reminders:
-        return "You have no upcoming reminders."
+        return f"You have no reminders{scope}." if label else "You have no upcoming reminders."
     lines = "\n".join(f"{i}. {reminder_line(r, today)}" for i, r in enumerate(reminders, 1))
-    return f"Your upcoming reminders:\n{lines}\n(Stored only: notifications aren't available yet.)"
+    head = f"Your reminders{scope}:" if label else "Your upcoming reminders:"
+    tail = "" if notifications else "\n(Stored only: desktop notifications aren't available right now.)"
+    return f"{head}\n{lines}{tail}"

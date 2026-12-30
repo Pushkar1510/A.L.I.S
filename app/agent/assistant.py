@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from collections.abc import Callable
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
@@ -40,8 +43,10 @@ from app.nlu.commands import (
     list_filter,
     priority_in,
     rename_in,
+    snooze_minutes_in,
     status_change_in,
     target_reference,
+    without_duration,
 )
 from app.nlu.dates import Resolution, resolve
 from app.nlu.extraction import extract
@@ -59,6 +64,7 @@ from app.nlu.replies import fmt_date, render
 from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
 from app.services.matching import is_full_match
 from app.services.schemas import ReminderCreate, ReminderUpdate, TaskCreate, TaskFilter, TaskUpdate
+from app.services.reminders import DISMISSABLE, SNOOZABLE, UNSEEN
 from app.services.tasks import ACTIVE
 
 logger = logging.getLogger(__name__)
@@ -67,6 +73,7 @@ _ACTION_INTENTS = {Intent.CREATE_REMINDER, Intent.CREATE_TASK, Intent.CREATE_CAL
 _EXECUTABLE = {
     Intent.CREATE_TASK, Intent.CREATE_REMINDER, Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK,
     Intent.DELETE_TASK, Intent.UPDATE_TASK, Intent.CANCEL_REMINDER, Intent.UPDATE_REMINDER,
+    Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER,
 }  # fmt: skip
 _TASK_TARGETS = {Intent.GET_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK, Intent.DELETE_TASK, Intent.UPDATE_TASK}
 _EMAIL_CONTENT_MIN_CHARS = 200
@@ -88,6 +95,7 @@ class Assistant:
     def __init__(
         self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None,
         services=None, history_messages: int = 10, max_direct_action_chars: int = 400,
+        notifications_active: bool | Callable[[], bool] = False,
     ) -> None:  # fmt: skip
         self.llm = llm
         self.clock = clock
@@ -96,7 +104,20 @@ class Assistant:
         self.store = store or (services.pending if services else PendingStore())
         self.history_messages = history_messages
         self.max_direct_action_chars = max_direct_action_chars
+        # Whether the scheduler is running and can notify; only then do replies say a notification will come.
+        self._notifications = notifications_active
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @property
+    def notifications_ready(self) -> bool:
+        n = self._notifications
+        try:
+            return bool(n() if callable(n) else n)
+        except Exception:
+            return False
+
+    def _delivery_note(self) -> str:
+        return R.WILL_NOTIFY if self.notifications_ready else R.NOT_DELIVERED
 
     # ------------------------------------------------------------------ entry point
 
@@ -153,8 +174,10 @@ class Assistant:
         if (
             pending is not None
             and rule == pending.intent
-            and rule in (Intent.UPDATE_TASK, Intent.UPDATE_REMINDER)
-            and "changes" in pending.missing_fields
+            and (
+                (rule in (Intent.UPDATE_TASK, Intent.UPDATE_REMINDER) and "changes" in pending.missing_fields)
+                or (rule == Intent.SNOOZE_REMINDER and "snooze_minutes" in pending.missing_fields)
+            )
         ):
             # "make it high priority" answering "what would you like to change?" also matches
             # the update rule; it is an answer, not a new request.
@@ -237,8 +260,9 @@ class Assistant:
             return AssistantReply(R.task_list(tasks, today, f.label), intent, cid,
                                   data={"tasks": [t.model_dump(mode="json") for t in tasks]})  # fmt: skip
         if intent == Intent.LIST_REMINDERS:
-            rems = S.reminders.list(upcoming_only=True)
-            return AssistantReply(R.reminder_list(rems, today), intent, cid,
+            label, rems = self._reminders_for(message, now)
+            text = R.reminder_list(rems, today, label, notifications=self.notifications_ready)
+            return AssistantReply(text, intent, cid,
                                   data={"reminders": [r.model_dump(mode="json") for r in rems]})  # fmt: skip
         if intent == Intent.UNDO:
             return self._undo(cid)
@@ -263,7 +287,11 @@ class Assistant:
                 p.ambiguities, p.issues = [], []
             kind = "task" if intent in _TASK_TARGETS else "reminder"
             p.target_kind = kind
-            p.target_ref = target_reference(message, model_target) or None
+            words = message
+            if intent == Intent.SNOOZE_REMINDER:
+                p.snooze_minutes = snooze_minutes_in(message)  # never invented: asked for if absent
+                words = without_duration(message)
+            p.target_ref = target_reference(words, model_target) or None
             if intent == Intent.UPDATE_TASK:
                 p.priority = priority_in(message)
                 p.new_status = status_change_in(message)
@@ -271,8 +299,11 @@ class Assistant:
                 p.new_title = rn[1] if rn else None
             p = self._resolve_target(p, now)
             if p is None:
-                ref = target_reference(message, model_target)
+                ref = target_reference(words, model_target)
                 noun = "task" if kind == "task" else "reminder"
+                if not ref and intent in (Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER):
+                    verb = "snooze" if intent == Intent.SNOOZE_REMINDER else "dismiss"
+                    return AssistantReply(f"There are no reminders I can {verb} right now.", intent, cid)
                 return AssistantReply(f"I couldn't find a {noun} matching “{ref}”.", intent, cid)
             if intent == Intent.DELETE_TASK and p.target_id is not None:
                 p.awaiting_confirmation = True
@@ -297,8 +328,14 @@ class Assistant:
                 found = S.tasks.list(TaskFilter(status=list(statuses) if statuses else None, limit=_MAX_OPTIONS))
             options = [TargetOption(id=t.id, label=R.task_line(t, now.date())) for t in found]
         else:
+            statuses = {Intent.SNOOZE_REMINDER: SNOOZABLE, Intent.DISMISS_REMINDER: DISMISSABLE}.get(p.intent)
             if p.target_ref:
-                found = S.reminders.find(p.target_ref)
+                found = S.reminders.find(p.target_ref, statuses=statuses)
+            elif statuses:
+                # Most recent first: "snooze it" usually means the one that just went off.
+                found = S.reminders.list(status=list(statuses - {"pending"}) or None, limit=_MAX_OPTIONS, newest_first=True)
+                if not found and p.intent == Intent.SNOOZE_REMINDER:
+                    found = S.reminders.list(upcoming_only=True, limit=_MAX_OPTIONS)
             else:
                 found = S.reminders.list(upcoming_only=True, limit=_MAX_OPTIONS)
             options = [TargetOption(id=r.id, label=R.reminder_line(r, now.date())) for r in found]
@@ -405,7 +442,7 @@ class Assistant:
                     title=p.title, scheduled_at=datetime.combine(p.due_date, p.due_time), timezone=p.timezone,
                     task_id=p.task_id,
                 ), conversation_id=cid)  # fmt: skip
-                text = f"Saved a reminder: {R.reminder_line(r.reminder, today)}. {R.NOT_DELIVERED}"
+                text = f"Saved a reminder: {R.reminder_line(r.reminder, today)}. {self._delivery_note()} {R.UNDO_HINT}"
                 return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
 
             if p.intent == Intent.GET_TASK:
@@ -456,7 +493,17 @@ class Assistant:
                 r = S.reminders.update(
                     p.target_id, ReminderUpdate(scheduled_at=new_local, timezone=current.timezone), conversation_id=cid
                 )
-                text = f"Moved the reminder: {R.reminder_line(r.reminder, today)}. {R.NOT_DELIVERED} {R.UNDO_HINT}"
+                text = f"Moved the reminder: {R.reminder_line(r.reminder, today)}. {self._delivery_note()} {R.UNDO_HINT}"
+                return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
+            if p.intent == Intent.SNOOZE_REMINDER:
+                r = S.reminders.snooze(p.target_id, p.snooze_minutes, conversation_id=cid)
+                text = (f"Snoozed for {_duration(p.snooze_minutes)}: {R.reminder_line(r.reminder, today)}. "
+                        f"{self._delivery_note()} {R.UNDO_HINT}")  # fmt: skip
+                return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
+
+            if p.intent == Intent.DISMISS_REMINDER:
+                r = S.reminders.dismiss(p.target_id, conversation_id=cid)
+                text = f"Dismissed the reminder “{r.reminder.title}”. {R.UNDO_HINT}"
                 return self._done(cid, p, text, {"reminder": r.reminder.model_dump(mode="json")}, r.operation_id)
         except (ConflictError, InvalidOperationError, NotFoundError) as exc:
             p.status = "failed"
@@ -487,9 +534,26 @@ class Assistant:
             "complete": f"marked “{name}” as not completed again",
             "cancel": f"reinstated “{name}”",
             "update": f"reverted the change to “{name}”",
-        }[op.action]
+            "snooze": f"undone the snooze of “{name}”",
+            "dismiss": f"un-dismissed “{name}”",
+        }.get(op.action, f"reverted the change to “{name}”")
         return AssistantReply(f"Done: I've {what}.", Intent.UNDO, cid,
                               data={"undone_operation_id": op.id}, operation_id=op.id)  # fmt: skip
+
+    def _reminders_for(self, message: str, now: datetime):
+        """'What have I missed?', 'reminders for today/tomorrow', or upcoming (default)."""
+        S, m = self.services.reminders, message.lower()
+        if re.search(r"\bmiss(?:ed)?\b", m):
+            return "missed", S.missed()
+        for word, offset in (("today", 0), ("tomorrow", 1)):
+            if re.search(rf"\b{word}\b", m):
+                day = now.date() + timedelta(days=offset)
+                zone = ZoneInfo(self.timezone)
+                start = datetime.combine(day, datetime.min.time(), zone)
+                end = datetime.combine(day + timedelta(days=1), datetime.min.time(), zone)
+                rems = [r for r in S.list(since=start, until=end) if r.status != "cancelled" and r.scheduled_at < end]
+                return word, rems
+        return None, S.list(upcoming_only=True)
 
     # ------------------------------------------------------------------ model-backed replies
 
@@ -530,3 +594,9 @@ class Assistant:
         )  # fmt: skip
         return AssistantReply(summary, Intent.SUMMARIZE_EMAIL, cid, proposal)
 
+
+
+def _duration(minutes: int) -> str:
+    h, m = divmod(minutes, 60)
+    parts = ([f"{h} hour" + ("s" if h != 1 else "")] if h else []) + ([f"{m} minute" + ("s" if m != 1 else "")] if m else [])
+    return " ".join(parts)

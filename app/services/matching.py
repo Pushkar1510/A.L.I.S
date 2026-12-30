@@ -21,6 +21,7 @@ STOPWORDS = {
     "reschedule", "postpone", "push", "get", "rid", "what", "whats", "status", "progress", "started",
     "start", "working", "be", "should", "can", "you", "now", "again", "back", "instead", "new",
     "have", "ve", "just", "need", "already", "list", "pending", "upcoming", "all", "remind", "it",
+    "snooze", "snoozed", "dismiss", "dismissed", "acknowledge", "missed",
 }  # fmt: skip
 _WORD = re.compile(r"[a-z0-9]+")
 

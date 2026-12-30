@@ -27,12 +27,16 @@ class Intent(StrEnum):
     UPDATE_REMINDER = "update_reminder"
     CANCEL_REMINDER = "cancel_reminder"
     UNDO = "undo"
+    # Phase 5: delivered reminders
+    SNOOZE_REMINDER = "snooze_reminder"
+    DISMISS_REMINDER = "dismiss_reminder"
 
 
 # Intents that change stored data.
 MUTATING_INTENTS = {
     Intent.CREATE_TASK, Intent.CREATE_REMINDER, Intent.UPDATE_TASK, Intent.COMPLETE_TASK, Intent.CANCEL_TASK,
     Intent.DELETE_TASK, Intent.UPDATE_REMINDER, Intent.CANCEL_REMINDER, Intent.UNDO,
+    Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER,
 }  # fmt: skip
 
 _S = r"[^.?!\n]*"  # stay within a sentence
@@ -43,9 +47,15 @@ _REM = r"reminders?"
 _RULES: list[tuple[Intent, re.Pattern[str]]] = [
     (Intent.UNDO, re.compile(r"^\s*(?:please\s+)?(?:undo|revert)\b|\bundo\s+(?:that|it|the\s+last|my\s+last)\b|\btake\s+that\s+back\b", re.I)),
     # Reminder management (before creation: "cancel my Rahul reminder" also contains "reminder").
+    (Intent.SNOOZE_REMINDER, re.compile(r"\bsnooze\b", re.I)),
+    (Intent.DISMISS_REMINDER, re.compile(rf"\b(?:dismiss|acknowledge)\b|\bclear\b{_S}\b{_REM}\b", re.I)),
     (Intent.CANCEL_REMINDER, re.compile(rf"\b(?:cancel|delete|remove|stop|turn\s+off|drop)\b{_S}\b{_REM}\b", re.I)),
     (Intent.UPDATE_REMINDER, re.compile(rf"\b(?:change|move|update|reschedule|push|postpone|shift|edit)\b{_S}\b{_REM}\b", re.I)),
-    (Intent.LIST_REMINDERS, re.compile(rf"\b(?:show|list|what\s+are|what's|whats|which|any|view|see|upcoming|my)\b{_S}\b{_REM}\b", re.I)),
+    (Intent.LIST_REMINDERS, re.compile(
+        rf"\b(?:show|list|what\s+are|what's|whats|which|any|view|see|upcoming|my)\b{_S}\b{_REM}\b"
+        rf"|\bwhat\s+{_REM}\b|\bmissed\b{_S}\b{_REM}\b|\b{_REM}\b{_S}\b(?:missed|miss)\b",
+        re.I,
+    )),
     (Intent.CREATE_REMINDER, re.compile(rf"\bremind\s+me\b|\b(?:set|create|add|make)\b{_S}\b(?:reminder|alarm)\b", re.I)),
     (Intent.SUMMARIZE_EMAIL, re.compile(rf"\b(?:summari[sz]e|tl;?dr|recap)\b{_S}\b(?:e-?mails?|mail|thread)\b", re.I)),
     (Intent.DRAFT_EMAIL, re.compile(rf"\b(?:draft|write|compose|reply\s+to|respond\s+to)\b{_S}\be-?mail\b", re.I)),

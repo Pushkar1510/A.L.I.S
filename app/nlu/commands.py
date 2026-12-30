@@ -179,3 +179,47 @@ def fallback_title(message: str) -> str | None:
 
 
 _REMIND_ONLY = re.compile(r"^remind\s+me\b", re.I)
+
+
+# ------------------------------------------------------------------ snooze durations
+
+_NUMWORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "ten": 10, "fifteen": 15,
+    "twenty": 20, "thirty": 30, "forty-five": 45, "forty five": 45, "sixty": 60, "ninety": 90,
+}  # fmt: skip
+_NUM = r"\d{1,4}|" + "|".join(sorted((re.escape(k) for k in _NUMWORDS), key=len, reverse=True))
+_DURATION = re.compile(
+    rf"\b(?:(?P<half>half\s+an?\s+hour)|(?P<n>{_NUM})\s*(?P<unit>minutes?|mins?|m|hours?|hrs?|h)\b"
+    rf"(?:\s+and\s+(?:a\s+)?(?P<andhalf>half))?)",
+    re.I,
+)
+_BARE_MINUTES = re.compile(r"^\s*(?:for\s+)?(\d{1,4})\s*[.!]?\s*$")
+
+
+def snooze_minutes_in(message: str, allow_bare_number: bool = False) -> int | None:
+    """Snooze length in minutes from the user's own words, or None. Never guessed.
+
+    "for 15 minutes", "5 min", "an hour", "half an hour", "1 hour and a half", "2h".
+    A bare number ("15") counts only when it answers "for how long?".
+    """
+    m = _DURATION.search(message)
+    if m:
+        if m.group("half"):
+            return 30
+        raw = m.group("n").lower()
+        n = int(raw) if raw.isdigit() else _NUMWORDS[" ".join(raw.split())]
+        unit = m.group("unit").lower()
+        minutes = n * 60 if unit.startswith("h") else n
+        if m.group("andhalf") and unit.startswith("h"):
+            minutes += 30
+        return minutes if minutes >= 1 else None
+    if allow_bare_number:
+        b = _BARE_MINUTES.match(message)
+        if b and int(b.group(1)) >= 1:
+            return int(b.group(1))
+    return None
+
+
+def without_duration(message: str) -> str:
+    """The message with the snooze duration removed (so "15 minutes" is not part of the target)."""
+    return _DURATION.sub(" ", message)

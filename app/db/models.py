@@ -59,10 +59,20 @@ class TaskPriority(StrEnum):
 
 
 class ReminderStatus(StrEnum):
-    PENDING = "pending"
-    TRIGGERED = "triggered"
-    DISMISSED = "dismissed"
-    CANCELLED = "cancelled"
+    PENDING = "pending"  # waiting for its time (or for a retry)
+    DELIVERING = "delivering"  # claimed by the scheduler; a notification attempt is in progress
+    DELIVERED = "delivered"  # the desktop notification server accepted the notification
+    DISMISSED = "dismissed"  # the user dismissed it
+    CANCELLED = "cancelled"  # the user cancelled it before delivery
+    MISSED = "missed"  # its time passed beyond the recovery window (e.g. laptop was off)
+    FAILED = "failed"  # every delivery attempt failed
+
+
+class DeliveryOutcome(StrEnum):
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"  # ALIS stopped mid-attempt; outcome unknown, retried
+    MISSED = "missed"
 
 
 class ProposalStatus(StrEnum):
@@ -157,19 +167,54 @@ class Reminder(Base):
     task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True)
     title: Mapped[str] = mapped_column(String(200))
     description: Mapped[str | None] = mapped_column(Text)
-    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime)  # the instant, in UTC
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime)  # the instant, in UTC (moves when snoozed)
     timezone: Mapped[str] = mapped_column(String(64))  # zone the user scheduled it in
     status: Mapped[str] = mapped_column(String(16), default=ReminderStatus.PENDING)
+    # Delivery state (Phase 5)
+    original_scheduled_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # first requested time
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # when the scheduler may try next
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    dismissed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     request_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
 
     task: Mapped[Task | None] = relationship(back_populates="reminders")
+    deliveries: Mapped[list[ReminderDelivery]] = relationship(
+        back_populates="reminder", cascade="all, delete-orphan", passive_deletes=True, order_by="ReminderDelivery.id"
+    )
 
     __table_args__ = (
         _check("status", ReminderStatus),
         Index("ix_reminders_owner_status_scheduled", "owner_id", "status", "scheduled_at"),
+        Index("ix_reminders_status_next_attempt", "status", "next_attempt_at"),
         UniqueConstraint("owner_id", "request_id", name="uq_reminders_owner_request"),
+    )
+
+
+class ReminderDelivery(Base):
+    """One row per delivery attempt (or missed decision). The audit trail for notifications."""
+
+    __tablename__ = "reminder_deliveries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reminder_id: Mapped[int] = mapped_column(ForeignKey("reminders.id", ondelete="CASCADE"))
+    attempt: Mapped[int] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(16))
+    error: Mapped[str | None] = mapped_column(Text)
+    notification_id: Mapped[str | None] = mapped_column(String(64))  # id returned by the notification server
+    due_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    reminder: Mapped[Reminder] = relationship(back_populates="deliveries")
+
+    __table_args__ = (
+        _check("outcome", DeliveryOutcome),
+        Index("ix_reminder_deliveries_reminder", "reminder_id", "id"),
     )
 
 
@@ -207,7 +252,7 @@ class Operation(Base):
     )
     entity_type: Mapped[str] = mapped_column(String(16))  # task | reminder
     entity_id: Mapped[int] = mapped_column(Integer)
-    action: Mapped[str] = mapped_column(String(16))  # create | update | complete | cancel | delete
+    action: Mapped[str] = mapped_column(String(16))  # create | update | complete | cancel | delete | snooze | dismiss
     before: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     after: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
@@ -215,6 +260,8 @@ class Operation(Base):
 
     __table_args__ = (
         CheckConstraint("entity_type IN ('task', 'reminder')", name="entity_type_valid"),
-        CheckConstraint("action IN ('create', 'update', 'complete', 'cancel', 'delete')", name="action_valid"),
+        CheckConstraint(
+            "action IN ('create', 'update', 'complete', 'cancel', 'delete', 'snooze', 'dismiss')", name="action_valid"
+        ),
         Index("ix_operations_owner_created", "owner_id", "created_at"),
     )

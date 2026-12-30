@@ -25,8 +25,9 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
     "integration: requires a running Ollama instance",
+    "desktop: shows real GNOME notifications (needs the user's desktop session)",
 ]
-addopts = "-m 'not integration'"
+addopts = "-m 'not integration and not desktop'"
 
 [tool.uv]
 package = false

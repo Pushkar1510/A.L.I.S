@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, time
 
-from app.nlu.commands import priority_in, status_change_in
+from app.nlu.commands import priority_in, snooze_minutes_in, status_change_in, without_duration
 from app.nlu.dates import Resolution
 from app.nlu.intents import Intent
 from app.nlu.proposals import ActionProposal, Issue, finalize
@@ -67,6 +67,17 @@ def apply_followup(p: ActionProposal, message: str, res: Resolution, now: dateti
     changed = False
     idx, mer = _choice(message), _meridiem(message)
 
+    # Snooze/dismiss target existing reminders; dates in the answer are not changes.
+    no_dates = p.intent in (Intent.SNOOZE_REMINDER, Intent.DISMISS_REMINDER)
+    if p.intent == Intent.SNOOZE_REMINDER:
+        choosing = p.target_id is None and bool(p.target_options)
+        # While a reminder is being chosen, a bare "2" picks option 2; afterwards it means 2 minutes.
+        minutes = snooze_minutes_in(message, allow_bare_number=not choosing)
+        if minutes is not None:
+            p.snooze_minutes, changed = minutes, True
+    if no_dates:
+        res = Resolution()
+
     # New explicit values always win (the user may also be correcting themselves).
     if res.date is not None:
         p.due_date, changed = res.date, True
@@ -105,7 +116,8 @@ def apply_followup(p: ActionProposal, message: str, res: Resolution, now: dateti
         if idx is not None and 0 <= idx < len(p.target_options):
             chosen = p.target_options[idx]
         else:
-            named = best_matches(message, p.target_options, lambda o: o.label)
+            words = without_duration(message) if p.intent == Intent.SNOOZE_REMINDER else message
+            named = best_matches(words, p.target_options, lambda o: o.label)
             if len(named) == 1:
                 chosen = named[0]
         if chosen is not None:

@@ -243,8 +243,11 @@ def test_reminder_update_cancel_and_list(svc, clock):
 
 
 def test_reminder_cannot_be_marked_triggered():
-    with pytest.raises(ValueError, match="delivery is not implemented"):
-        ReminderUpdate(status="triggered")
+    # Phase 5: delivery exists now, but only the scheduler may record it (message updated from
+    # "delivery is not implemented"; the rule is stricter: no delivery state can be set by hand).
+    for status in ("triggered", "delivered", "delivering", "dismissed", "missed", "failed"):
+        with pytest.raises(ValueError, match="managed by the scheduler"):
+            ReminderUpdate(status=status)
 
 
 def test_past_reminders_not_upcoming(svc, clock):

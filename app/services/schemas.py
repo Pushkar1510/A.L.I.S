@@ -161,10 +161,22 @@ class ReminderUpdate(_Strict):
         for f in ("title", "scheduled_at", "timezone", "status"):
             if f in self.model_fields_set and getattr(self, f) is None:
                 raise ValueError(f"{f} cannot be null.")
-        if self.status in (ReminderStatus.TRIGGERED, ReminderStatus.DISMISSED):
-            # Delivery does not exist yet; nothing may claim a reminder was triggered.
-            raise ValueError("Reminder delivery is not implemented; status can only be pending or cancelled.")
+        if self.status is not None and self.status not in (ReminderStatus.PENDING, ReminderStatus.CANCELLED):
+            # Only the scheduler records delivery; nothing else may claim a reminder was delivered.
+            raise ValueError(
+                "Delivery state is managed by the scheduler; status can only be set to pending or cancelled "
+                "(use /snooze or /dismiss)."
+            )
         return self
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _known_status(cls, v):
+        if isinstance(v, str) and v not in {s.value for s in ReminderStatus}:
+            raise ValueError(
+                "Delivery state is managed by the scheduler; status can only be set to pending or cancelled."
+            )
+        return v
 
 
 class ReminderOut(BaseModel):
@@ -178,6 +190,12 @@ class ReminderOut(BaseModel):
     scheduled_local: datetime | None = None
     timezone: str
     status: ReminderStatus
+    original_scheduled_at: datetime | None = None
+    next_attempt_at: datetime | None = None
+    attempts: int = 0
+    last_error: str | None = None
+    delivered_at: datetime | None = None
+    dismissed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -186,6 +204,24 @@ class ReminderOut(BaseModel):
         if self.scheduled_local is None:
             self.scheduled_local = self.scheduled_at.astimezone(ZoneInfo(self.timezone))
         return self
+
+
+class SnoozeRequest(_Strict):
+    minutes: int = Field(ge=1, le=7 * 24 * 60, description="5, 15, 30 or any custom number of minutes")
+
+
+class ReminderDeliveryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    reminder_id: int
+    attempt: int
+    outcome: str  # delivered | failed | interrupted | missed
+    error: str | None
+    notification_id: str | None
+    due_at: datetime
+    started_at: datetime
+    finished_at: datetime | None
 
 
 # ------------------------------------------------------------------ misc

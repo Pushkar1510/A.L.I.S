@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
@@ -53,6 +54,23 @@ class Settings(BaseSettings):
     # Messages longer than this cannot change tasks/reminders without explicit confirmation
     # (pasted emails/documents are untrusted and must not trigger database operations).
     max_direct_action_chars: int = Field(default=400, gt=0)
+
+    # Phase 5: reminder scheduler and desktop notifications (single local process only).
+    scheduler_enabled: bool = True
+    # A reminder that was never attempted and is at most this late (e.g. ALIS was off) is
+    # delivered right after startup; an older one is marked "missed" and not shown.
+    reminder_recovery_window_minutes: float = Field(default=120, ge=0)
+    # First retry after a failed notification; doubles each attempt, capped below.
+    reminder_retry_interval_seconds: float = Field(default=60, gt=0)
+    reminder_retry_max_interval_seconds: float = Field(default=1800, gt=0)
+    # After this many failed attempts the reminder becomes "failed" (visible in the API).
+    reminder_max_attempts: int = Field(default=5, ge=1, le=50)
+    # The scheduler re-reads the database at least this often, even without changes.
+    scheduler_reconcile_seconds: float = Field(default=60, ge=1, le=3600)
+    # A reminder stuck in "delivering" longer than this is treated as interrupted.
+    reminder_claim_lease_seconds: float = Field(default=120, ge=10)
+    notification_urgency: Literal["low", "normal", "critical"] = "normal"
+    notification_timeout_seconds: float = Field(default=10, gt=0, le=60)
 
 
 @lru_cache

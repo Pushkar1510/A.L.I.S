@@ -9,16 +9,28 @@ from fastapi.responses import JSONResponse
 
 from app.agent.assistant import Assistant
 from app.agent.llm import LLMClient, OllamaClient
-from app.api.routes import chat, conversations, operations, reminders, tasks
+from app.api.routes import chat, conversations, operations, reminders, scheduler, tasks
 from app.core.clock import Clock, system_clock
 from app.core.config import get_settings
 from app.db.session import Database, StorageError
+from app.scheduler.notifier import Notifier, NotifySendNotifier
+from app.scheduler.scheduler import ReminderScheduler, SchedulerConfig
 from app.services.container import Services
 from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
 
 
-def create_app(llm: LLMClient | None = None, clock: Clock | None = None, database: Database | None = None) -> FastAPI:
+def _notifications_ready(sched: ReminderScheduler | None):
+    if sched is None:
+        return False
+    return lambda: sched.running and sched.notifier.availability()[0]
+
+
+def create_app(
+    llm: LLMClient | None = None, clock: Clock | None = None, database: Database | None = None,
+    notifier: Notifier | None = None, scheduler_enabled: bool | None = None,
+) -> FastAPI:  # fmt: skip
     settings = get_settings()
+    run_scheduler = settings.scheduler_enabled if scheduler_enabled is None else scheduler_enabled
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -30,6 +42,15 @@ def create_app(llm: LLMClient | None = None, clock: Clock | None = None, databas
         )
         app.state.llm = llm or OllamaClient(settings)
         app.state.services = services
+        app.state.scheduler = None
+        if run_scheduler:
+            sched = ReminderScheduler(
+                db, app_clock, notifier or NotifySendNotifier(timeout=settings.notification_timeout_seconds),
+                SchedulerConfig.from_settings(settings),
+            )
+            services.reminders.on_change = sched.wake
+            await sched.start()
+            app.state.scheduler = sched
         app.state.assistant = Assistant(
             llm=app.state.llm,
             clock=app_clock,
@@ -37,13 +58,19 @@ def create_app(llm: LLMClient | None = None, clock: Clock | None = None, databas
             services=services,
             history_messages=settings.chat_history_messages,
             max_direct_action_chars=settings.max_direct_action_chars,
+            notifications_active=_notifications_ready(app.state.scheduler),
         )
-        yield
+        try:
+            yield
+        finally:
+            if app.state.scheduler is not None:
+                services.reminders.on_change = None
+                await app.state.scheduler.stop()
         await app.state.llm.aclose()
         if database is None:
             db.dispose()
 
-    app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.5.0", lifespan=lifespan)
 
     def error(status: int, detail) -> JSONResponse:
         return JSONResponse(status_code=status, content={"status": "error", "detail": detail})
@@ -82,6 +109,7 @@ def create_app(llm: LLMClient | None = None, clock: Clock | None = None, databas
     app.include_router(reminders.router)
     app.include_router(conversations.router)
     app.include_router(operations.router)
+    app.include_router(scheduler.router)
     return app
 
 
