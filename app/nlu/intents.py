@@ -32,6 +32,9 @@ class Intent(StrEnum):
     DISMISS_REMINDER = "dismiss_reminder"
     # Phase 6: changing external calendar data. Always refused in code (read-only phase).
     MODIFY_CALENDAR_EVENT = "modify_calendar_event"
+    # Phase 7: reading Gmail (read-only), and changing it (always refused in code).
+    QUERY_EMAIL = "query_email"
+    MODIFY_EMAIL = "modify_email"
 
 
 # Intents that change stored data.
@@ -59,8 +62,30 @@ _RULES: list[tuple[Intent, re.Pattern[str]]] = [
         re.I,
     )),
     (Intent.CREATE_REMINDER, re.compile(rf"\bremind\s+me\b|\b(?:set|create|add|make)\b{_S}\b(?:reminder|alarm)\b", re.I)),
+    # Changing the mailbox: always refused (read-only). Not when it's about a task/reminder/draft.
+    (Intent.MODIFY_EMAIL, re.compile(
+        r"^(?!.*\b(?:tasks?|to-?dos?|reminders?|draft|drafting|compose|write)\b)(?:.*?)"
+        rf"(?:\b(?:send|forward|archive|delete|trash|bin|unsubscribe|star|unstar|flag|snooze|move|label|block|spam|filter)\b{_S}\b(?:e-?mails?|mails?|messages?|inbox|threads?|newsletters?)\b"
+        rf"|\bmark\b{_S}\b(?:e-?mails?|mails?|messages?|threads?|inbox|everything|them|it|all)\b{_S}\b(?:as\s+)?(?:read|unread|important|spam|done)\b"
+        rf"|\b(?:e-?mails?|mails?|messages?)\b{_S}\bas\s+(?:read|unread|spam)\b"
+        rf"|\b(?:send|reply|respond)\b{_S}\b(?:to\s+)?(?:him|her|them|it|the\s+client|my\s+manager)\b{_S}\b(?:saying|that|now)\b"
+        rf"|\b(?:clean\s+up|empty|clear)\b{_S}\b(?:inbox|trash|spam)\b"
+        rf"|\b(?:change|update|set\s+up|create|add)\b{_S}\b(?:gmail|e-?mail)\s+(?:settings?|filters?|labels?|signature|forwarding|vacation|auto-?reply)\b)",
+        re.I,
+    )),
     (Intent.SUMMARIZE_EMAIL, re.compile(rf"\b(?:summari[sz]e|tl;?dr|recap)\b{_S}\b(?:e-?mails?|mail|thread)\b", re.I)),
     (Intent.DRAFT_EMAIL, re.compile(rf"\b(?:draft|write|compose|reply\s+to|respond\s+to)\b{_S}\be-?mail\b", re.I)),
+    # Reading Gmail (read-only). Before task rules: "what tasks are mentioned in my emails?".
+    (Intent.QUERY_EMAIL, re.compile(
+        r"^(?!.*\b(?:add|create|make|remind)\b)(?:.*?)"
+        rf"(?:\b(?:check|show|list|read|any|find|search|look\s+for|look\s+up|what|which|who|how\s+many|get|fetch|open|see|view|give\s+me|tell\s+me|do\s+i\s+have|have\s+i\s+got|got|new|unread|latest|recent|important)\b{_S}\b(?:e-?mails?|inbox|mails?|gmail|mailbox)\b"
+        rf"|\b(?:e-?mails?|inbox|mails?)\b{_S}\b(?:from|about|regarding|mention(?:ed|ing|s)?|where|that|with)\b"
+        r"|\b(?:do|did)\s+i\s+(?:need|have)\s+to\s+(?:reply|respond|answer)\b|\bneed(?:s)?\s+(?:a\s+|my\s+)?(?:reply|response|answer)\b"
+        r"|\b(?:anything|anyone|who)\b[^.?!\n]*\b(?:reply|respond)\s+to\b|\bwaiting\s+(?:on|for)\b[^.?!\n]*\b(?:reply|response|replies|answers?|to\s+(?:reply|respond|get\s+back))\b"
+        r"|\b(?:inbox|e-?mail|morning)\s+(?:briefing|summary|digest|overview)\b|\bbrief\s+me\b[^.?!\n]*\b(?:inbox|e-?mails?|mail)\b"
+        r"|\bsummari[sz]e\b[^.?!\n]*\b(?:discussion|conversation\s+with|conversation\s+about|e-?mail\s+conversation|chain)\b)",
+        re.I,
+    )),
     # Changing/answering existing calendar events (not tasks or reminders, matched above).
     (
         Intent.MODIFY_CALENDAR_EVENT,

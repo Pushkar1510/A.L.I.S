@@ -224,9 +224,12 @@ class CalendarService:
 
     def account(self, selector: str) -> AccountOut:
         try:
-            return self.connector.accounts.get(selector)
+            acc = self.connector.accounts.get(selector)
         except NotFoundError as exc:
             raise AccountUnavailable(str(exc), not_found=True) from None
+        if acc.status != "disconnected" and acc.has_credentials:
+            self.connector.require(acc, "calendar")
+        return acc
 
     def connected(self) -> list[AccountOut]:
         return [a for a in self.connector.accounts.list("google") if a.status not in ("disconnected",)]

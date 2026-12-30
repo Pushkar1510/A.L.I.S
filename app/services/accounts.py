@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.clock import Clock
 from app.db.models import DEFAULT_OWNER, AccountLabel, AccountProvider, AccountStatus, ExternalAccount
 from app.db.session import Database
+from app.integrations.google.oauth import permissions_of
 from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
 
 _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
@@ -35,6 +36,7 @@ class AccountOut(BaseModel):
     status: str
     timezone: str | None
     scopes: list[str]
+    permissions: dict[str, bool]  # {"calendar": bool, "gmail": bool}: granted AND enabled in ALIS
     has_credentials: bool
     last_error: str | None
     created_at: datetime
@@ -43,7 +45,8 @@ class AccountOut(BaseModel):
 
     @classmethod
     def of(cls, a: ExternalAccount) -> AccountOut:
-        return cls.model_validate({**{c.key: getattr(a, c.key) for c in a.__table__.columns}, "has_credentials": bool(a.credential_ref)})
+        cols = {c.key: getattr(a, c.key) for c in a.__table__.columns}
+        return cls.model_validate({**cols, "has_credentials": bool(a.credential_ref), "permissions": permissions_of(a.scopes)})
 
 
 class AccountService:
@@ -126,3 +129,12 @@ class AccountService:
             acc = self._find(s, account_id)
             if acc.timezone != timezone:
                 acc.timezone, acc.updated_at = timezone, self.clock()
+
+    def set_scopes(self, account_id: str, scopes: list[str]) -> AccountOut:
+        """Record which read-only permissions are usable for this account."""
+        with self.db.session() as s:
+            acc = self._find(s, account_id)
+            if sorted(acc.scopes or []) != sorted(scopes):
+                acc.scopes, acc.updated_at = list(scopes), self.clock()
+            s.flush()
+            return AccountOut.of(acc)

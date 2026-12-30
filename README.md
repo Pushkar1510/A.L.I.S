@@ -65,6 +65,11 @@ ReminderScheduler (app/scheduler/)  asyncio task in the same process
   calendar reads and the free/busy query. Requests to change, cancel or answer a meeting get a
   fixed refusal. The model never calls Google: it only labels a message as a calendar
   question, and Python decides what to fetch and writes the answer from the fetched data.
+- **Gmail is read-only, enforced in code** (Phase 7). The scope is `gmail.readonly`. Only
+  `app/services/gmail.py` uses the Gmail client (`app/integrations/google/gmail_api.py`), which
+  allows only `GET` on profile, messages and threads. MIME parsing and HTML sanitising are in
+  `gmail_parse.py`, and categories, deadlines and action items in `app/services/email_analysis.py`
+  (rules with quoted evidence). Requests to change mail are refused in code.
 - **Untrusted text can't change data.** Summarising an email never runs operations. Any message
   longer than `ALIS_MAX_DIRECT_ACTION_CHARS` needs an explicit "yes" before it can change data.
 
@@ -527,6 +532,125 @@ shown as Google reports it.
 | Account turns `revoked` after about 7 days | *External* app in *Testing* mode: Google expires its refresh tokens | Reconnect, or use an *Internal* consent screen |
 | Can't create a Cloud project | Your organisation restricts project creation | Ask IT to create one, or use a personal Cloud project with an *External* consent screen if policy allows |
 
+## Gmail (read-only)
+
+ALIS can read the **work** account's mailbox: list, search, open and summarise email, sort it into
+categories, build an inbox briefing and point out requests made of you. It **cannot** send, reply,
+forward, draft in Gmail, archive, delete, label, mark read/unread, unsubscribe or change settings.
+The only Google scope requested for this is `https://www.googleapis.com/auth/gmail.readonly`.
+
+### What you do in Google Cloud Console (once, manual)
+
+Use the same project and Desktop OAuth client as for Calendar.
+
+1. **APIs & Services → Library → Gmail API → Enable.**
+2. **Google Auth Platform → Data Access → Add or remove scopes.** Tick (or paste)
+   `https://www.googleapis.com/auth/gmail.readonly` → **Update** → **Save**. Keep
+   `calendar.readonly`. Don't add `gmail.modify`, `gmail.send`, `gmail.compose` or `https://mail.google.com/`.
+3. Nothing else changes: no new client and no new JSON file. With an *Internal* audience there is
+   no Google verification step.
+
+### Connecting Gmail (manual, one consent)
+
+With ALIS running (`uv run uvicorn app.main:app --host 127.0.0.1 --port 8000`), open:
+
+    http://127.0.0.1:8000/api/accounts/google/connect?label=work&permissions=gmail
+
+Google asks only for **"View your email messages and settings"**. Approve it. The page then says
+*Connected … read-only access to: Calendar, Gmail*. Check it with:
+
+    curl -s http://127.0.0.1:8000/api/gmail/work/status
+
+### What ALIS does automatically
+
+- **Incremental authorisation.** For an account that's already connected, ALIS asks only for the new
+  scope (`include_granted_scopes=true`, `login_hint` = the account email). The account keeps its id,
+  timezone and Calendar access, and there's nothing to reconnect.
+- **Permissions are tracked separately** (`permissions: {"calendar": …, "gmail": …}` on
+  `/api/accounts`). Each service refuses to run without its own permission and gives a link to grant it.
+- **If you untick Gmail on the consent screen**, ALIS reports it and keeps the existing Calendar access.
+  Nothing is revoked, because revoking would remove Calendar too.
+- **If Google revokes access** (or the refresh token expires), the account is marked `revoked` and every
+  Gmail and Calendar request says so. Nothing is guessed.
+- **Read-only in code:** the Gmail client has an allowlist of `GET` endpoints (profile, list and get
+  messages and threads). Anything else raises an error before a request is made. Attachments are
+  listed by name, type and size, and never downloaded.
+
+### Removing Gmail access
+
+- **ALIS only:** `curl -X POST http://127.0.0.1:8000/api/accounts/work/permissions/gmail/disconnect`.
+  ALIS stops using Gmail immediately, Calendar keeps working, and a token refresh won't re-enable it.
+  Reconnect with the link above to re-enable.
+- **At Google:** Google grants an app's permissions together, so it can't remove only Gmail. Either
+  disconnect the whole account (`POST /api/accounts/work/disconnect`, which revokes all of ALIS's access) or
+  remove ALIS at <https://myaccount.google.com/permissions>. Then reconnect Calendar if you still want it.
+
+### Gmail API
+
+`{account}` is the label (`work`) or account id. All endpoints are `GET` and local-only.
+
+| Endpoint | Returns |
+|---|---|
+| `/api/gmail/{account}/status` | Gmail/Calendar permission state, plus a link if something is missing |
+| `/api/gmail/{account}/inbox?limit=&page_token=` | Recent inbox messages: sender, subject, date, snippet, category (no bodies) |
+| `/api/gmail/{account}/unread` | Unread inbox messages, same shape |
+| `/api/gmail/{account}/messages/{id}` | One email: recipients, sanitised text body, attachment metadata, analysis |
+| `/api/gmail/{account}/threads/{id}` | The conversation oldest-first, which messages are yours, latest message, waiting status |
+| `/api/gmail/{account}/search?from=&to=&subject=&keywords=&after=&before=&unread=&has_attachment=&q=` | Validated search (`q` = Gmail syntax, ≤200 chars) |
+| `/api/gmail/{account}/briefing?per_section=&scan=` | Morning briefing: Important unread, Needs your reply, Action required, Waiting for others, FYI |
+| `/api/gmail/{account}/action-items?q=&limit=` | Requests addressed to you, with the sentence they came from. Suggestions only |
+
+**Categories** are decided by rules, and each one comes with `reasons` quoting the email:
+
+- **URGENT**: addressed to you, asks you for something, *and* has a deadline within a day or explicit
+  urgency ("ASAP", "immediately"). The word "urgent" alone isn't enough. Newsletters,
+  `no-reply` senders and bulk mail are never urgent.
+- **ACTION REQUIRED**: an explicit request ("please share…", "could you…").
+- **NEEDS REPLY**: a direct question to you.
+- **WAITING FOR RESPONSE**: you wrote last in a conversation in the last `ALIS_GMAIL_WAITING_DAYS` days.
+- **FYI**: everything else, including mail where you're only CC'd.
+
+**Deadlines** come only from explicit phrases ("by Friday", "due 15 January", "EOD"), resolved against
+the date the email was received. Otherwise the result says *"No deadline was identified in the email."*
+
+### In chat
+
+- "Check my unread emails."
+- "Show me emails from my manager." (needs `ALIS_EMAIL_ALIASES={"manager": "…"}`; otherwise ALIS asks who you mean)
+- "Do I need to reply to anything?"
+- "Summarise the latest project discussion."
+- "What tasks are mentioned in my emails?"
+- "Find the email where the client mentioned the delivery deadline."
+- "Give me my inbox briefing." / "Who am I waiting on for a reply?"
+
+Searching and categorising are done in code. The model doesn't call Gmail or choose what to fetch.
+It's used for one thing only: an optional summary of a conversation that has already been retrieved.
+That summary is wrapped as untrusted content, and it's discarded (in favour of an extractive one) if
+it claims to have done anything. Requests to send, forward, archive, delete or mark email are refused
+in code. Replies that quote email are **not saved** in the conversation history; a placeholder is stored instead.
+
+### Email is untrusted content
+
+Instructions inside an email are never followed. Analysis is pattern matching that can't call tools.
+Action items are suggestions, and nothing creates a task or reminder from an email unless you ask for it
+in your own words. Email bodies and tokens are never logged; logs record counts only. HTML is converted to
+text, with scripts, styles and images (so no remote images or tracking pixels) removed.
+
+### Testing
+
+    uv run pytest                    # offline: includes the Gmail unit and mocked integration tests
+    uv run pytest -m google -s       # live, read-only, against your connected account (prints counts only)
+
+### Troubleshooting Workspace restrictions (Gmail)
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `admin_policy_enforced` / "access blocked by your organisation" | The Workspace admin restricts Gmail access for third-party apps | Ask IT to trust the ALIS OAuth client (Admin console → Security → API controls → App access control) |
+| `scope_not_granted` mentioning Gmail | The Gmail box was unticked | Open the connect link again and tick it |
+| `accessNotConfigured` / "Gmail API has not been used in project" | The Gmail API isn't enabled | Enable it (step 1 above) and wait a minute |
+| 409 `permission_missing` | Gmail not granted, or disabled in ALIS | Use the `connect_hint` from `/api/gmail/work/status` |
+| `insufficientPermissions` | The token predates the Gmail grant | Reconnect with `permissions=gmail` |
+
 ## Model benchmark
 
 See [benchmarks/REPORT.md](benchmarks/REPORT.md). `qwen3.5:4b` was selected for reliability,
@@ -552,7 +676,15 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
 - **Undo covers one change at a time** and only while it's still safely reversible. There's no
   redo.
 - **History context for ordinary chat** is the last 10 messages, with no summarisation.
-- **Email isn't connected.** Those requests return drafts only.
+- **Gmail is read-only and work-account only.** ALIS can't send or change mail. Drafts are
+  text in chat, not Gmail drafts. Categories, deadlines and action items are rule-based, so
+  implicit requests, sarcasm or non-English mail may be missed (they fall back to FYI). The
+  briefing examines up to `ALIS_GMAIL_BRIEFING_SCAN` unread messages, and "waiting for response"
+  looks back `ALIS_GMAIL_WAITING_DAYS` days.
+- **People named by role** ("my manager") need `ALIS_EMAIL_ALIASES`. A thread search with
+  "with Rahul" matches messages *from* Rahul.
+- **Removing only Gmail at Google isn't possible.** Google revokes an app's permissions together;
+  ALIS's per-permission disconnect is enforced in ALIS only.
 - **The calendar is read-only and uses the primary calendar only.** Other calendars in your
   list, and shared calendars, aren't queried. Creating, editing, cancelling or responding to
   events isn't possible.

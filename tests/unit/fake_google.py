@@ -1,4 +1,4 @@
-"""A fake Google (OAuth + Calendar v3) on httpx.MockTransport. No network, no real credentials.
+"""A fake Google (OAuth with incremental scopes + Calendar v3 + Gmail v1, read endpoints) on httpx.MockTransport. No network, no real credentials.
 
 It checks what a real server would: PKCE (S256), client credentials, bearer tokens (each
 token belongs to exactly one account), expiry, revoked refresh tokens. It records every
@@ -18,6 +18,8 @@ import httpx
 CLIENT_ID = "test-client.apps.googleusercontent.com"
 CLIENT_SECRET = "test-secret-do-not-use"
 READONLY = "https://www.googleapis.com/auth/calendar.readonly"
+GMAIL = "https://www.googleapis.com/auth/gmail.readonly"
+KNOWN_SCOPES = {READONLY, GMAIL}
 
 
 class FakeGoogle:
@@ -31,7 +33,14 @@ class FakeGoogle:
         self.requests: list[tuple[str, str]] = []
         self.fail_calendar: dict[str, httpx.Response] = {}  # email -> response to return
         self.freebusy_errors: dict[str, list] = {}
-        self.granted_scope = READONLY
+        self.granted_scope: str | None = None  # set to force the scope string Google reports
+        self.grants: dict[str, set[str]] = {}  # email -> scopes the user has granted ALIS
+        self.deny: set[str] = set()  # scopes the user unticks on the consent screen
+        self.token_scopes: dict[str, set[str]] = {}  # access token -> scopes
+        self.auth_params: list[dict] = []  # every consent-screen URL's parameters
+        self.mailboxes: dict[str, list[dict]] = {}  # email -> Gmail messages (format=full)
+        self.gmail_queries: list[dict] = []
+        self.fail_gmail: dict[str, httpx.Response] = {}
         self.network_down = False
         self.n = 0
 
@@ -44,7 +53,13 @@ class FakeGoogle:
         """What the user's browser + Google consent screen do: returns (state, code)."""
         q = {k: v[0] for k, v in parse_qs(urlsplit(auth_url).query).items()}
         assert q["client_id"] == CLIENT_ID and q["code_challenge_method"] == "S256"
-        assert q["scope"] == READONLY, q["scope"]
+        requested = set(q["scope"].split())
+        assert requested and requested <= KNOWN_SCOPES, q["scope"]  # never modify/send scopes
+        self.auth_params.append(q)
+        granted = requested - self.deny
+        if q.get("include_granted_scopes") == "true":
+            granted |= self.grants.get(email, set())
+        self.grants[email] = granted
         self.n += 1
         code = f"code-{self.n}"
         self.codes[code] = (email, q["code_challenge"])
@@ -58,6 +73,14 @@ class FakeGoogle:
         for t, e in list(self.refresh_tokens.items()):
             if e == email:
                 del self.refresh_tokens[t]
+        self.grants.pop(email, None)
+
+    def add_mailbox(self, email: str, messages: list[dict] | None = None) -> None:
+        self.mailboxes[email] = list(messages or [])
+
+    def writes(self) -> list[tuple[str, str]]:
+        """Every request to a Google data API that wasn't a GET (OAuth endpoints excluded)."""
+        return [(m, u) for m, u in self.requests if m != "GET" and not u.startswith("oauth2.") and "freeBusy" not in u]
 
     # ---------- transport
 
@@ -79,6 +102,8 @@ class FakeGoogle:
             return httpx.Response(200, json={})
         if host == "www.googleapis.com" and path.startswith("/calendar/v3/"):
             return self._calendar(req, path.removeprefix("/calendar/v3"))
+        if host == "gmail.googleapis.com" and path.startswith("/gmail/v1/"):
+            return self._gmail(req, path.removeprefix("/gmail/v1"))
         return httpx.Response(404, json={"error": "not found"})
 
     def _token(self, f: dict) -> httpx.Response:
@@ -107,7 +132,10 @@ class FakeGoogle:
         self.n += 1
         at = f"at-{email}-{self.n}"
         self.access[at] = (email, self.clock() + timedelta(seconds=3600))
-        body = {"access_token": at, "token_type": "Bearer", "expires_in": 3599, "scope": self.granted_scope}
+        scopes = self.grants.get(email, {READONLY})
+        self.token_scopes[at] = set(scopes)
+        scope = self.granted_scope if self.granted_scope is not None else " ".join(sorted(scopes))
+        body = {"access_token": at, "token_type": "Bearer", "expires_in": 3599, "scope": scope}
         if refresh:
             body["refresh_token"] = refresh
         return httpx.Response(200, json=body)
@@ -126,6 +154,8 @@ class FakeGoogle:
             return httpx.Response(401, json={"error": {"code": 401, "message": "Invalid Credentials", "errors": [{"reason": "authError"}]}})
         if email in self.fail_calendar:
             return self.fail_calendar[email]
+        if READONLY not in self.token_scopes.get(req.headers["authorization"].removeprefix("Bearer "), {READONLY}):
+            return _insufficient()
         cal = self.calendars[email]
         if req.method == "GET" and path == "/calendars/primary":
             return httpx.Response(200, json={"kind": "calendar#calendar", "id": email, "summary": email, "timeZone": cal["timeZone"]})
@@ -157,6 +187,137 @@ class FakeGoogle:
                              "end": min(en, tmax).astimezone(UTC).isoformat().replace("+00:00", "Z")})
             return httpx.Response(200, json={"kind": "calendar#freeBusy", "calendars": {"primary": {"busy": busy}}})
         return httpx.Response(403, json={"error": {"code": 403, "message": "Insufficient Permission", "errors": [{"reason": "insufficientPermissions"}]}})
+
+    # ---------- Gmail (read endpoints only; anything else is 403/405 like a read-only token gets)
+
+    def _gmail(self, req: httpx.Request, path: str) -> httpx.Response:
+        email = self._who(req)
+        if email is None:
+            return httpx.Response(401, json={"error": {"code": 401, "message": "Invalid Credentials", "errors": [{"reason": "authError"}]}})
+        if GMAIL not in self.token_scopes.get(req.headers["authorization"].removeprefix("Bearer "), set()):
+            return _insufficient()
+        if email in self.fail_gmail:
+            return self.fail_gmail[email]
+        if req.method != "GET":
+            return _insufficient()
+        box = self.mailboxes.get(email, [])
+        p = req.url.params
+        if path == "/users/me/profile":
+            return httpx.Response(200, json={"emailAddress": email, "messagesTotal": len(box), "historyId": "1"})
+        if path == "/users/me/messages":
+            self.gmail_queries.append({k: p.get(k) for k in ("q", "maxResults", "pageToken", "includeSpamTrash")})
+            items = [m for m in box if _matches(m, p.get("q") or "", self.clock())]
+            items.sort(key=lambda m: int(m["internalDate"]), reverse=True)
+            size, offset = int(p.get("maxResults", 100)), int(p.get("pageToken") or 0)
+            page = items[offset : offset + size]
+            body = {"messages": [{"id": m["id"], "threadId": m["threadId"]} for m in page], "resultSizeEstimate": len(items)}
+            if offset + size < len(items):
+                body["nextPageToken"] = str(offset + size)
+            if not page:
+                body.pop("messages")
+            return httpx.Response(200, json=body)
+        fmt = p.get("format", "full")
+        headers = p.get_list("metadataHeaders")
+        if path.startswith("/users/me/messages/"):
+            m = next((m for m in box if m["id"] == path.rsplit("/", 1)[1]), None)
+            if m is None:
+                return httpx.Response(404, json={"error": {"code": 404, "message": "Requested entity was not found.", "errors": [{"reason": "notFound"}]}})
+            return httpx.Response(200, json=_shape(m, fmt, headers))
+        if path.startswith("/users/me/threads/"):
+            tid = path.rsplit("/", 1)[1]
+            msgs = sorted((m for m in box if m["threadId"] == tid), key=lambda m: int(m["internalDate"]))
+            if not msgs:
+                return httpx.Response(404, json={"error": {"code": 404, "message": "Requested entity was not found.", "errors": [{"reason": "notFound"}]}})
+            return httpx.Response(200, json={"id": tid, "messages": [_shape(m, fmt, headers) for m in msgs]})
+        return _insufficient()
+
+
+def _insufficient() -> httpx.Response:
+    return httpx.Response(403, json={"error": {"code": 403, "message": "Request had insufficient authentication scopes.",
+                                               "errors": [{"reason": "insufficientPermissions"}]}})  # fmt: skip
+
+
+def _header(m: dict, name: str) -> str:
+    return next((h["value"] for h in m["payload"].get("headers", []) if h["name"].lower() == name.lower()), "")
+
+
+def _text_of(part: dict) -> str:
+    out = ""
+    data = (part.get("body") or {}).get("data")
+    if data and not part.get("filename"):
+        out += base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+    for sub in part.get("parts") or []:
+        out += " " + _text_of(sub)
+    return out
+
+
+def _matches(m: dict, q: str, now: datetime) -> bool:
+    import re
+
+    labels = set(m.get("labelIds", []))
+    when = datetime.fromtimestamp(int(m["internalDate"]) / 1000, UTC)
+    for neg, op, val in re.findall(r'(-?)(?:(\w+):)?("[^"]*"|[^\s()]+)', q.replace("(", " ").replace(")", " ")):
+        val = val.strip('"').lower()
+        if op == "in":
+            ok = {"inbox": "INBOX" in labels, "sent": "SENT" in labels, "spam": "SPAM" in labels, "trash": "TRASH" in labels}.get(val, True)
+        elif op == "is":
+            ok = {"unread": "UNREAD" in labels, "read": "UNREAD" not in labels}.get(val, True)
+        elif op in ("from", "to", "subject"):
+            ok = val in _header(m, op).lower()
+        elif op == "has":
+            ok = val != "attachment" or "filename" in json.dumps(m["payload"]) and bool(re.search(r'"filename": "[^"]+"', json.dumps(m["payload"])))
+        elif op == "newer_than":
+            ok = when >= now - timedelta(days=int(val.rstrip("d")))
+        elif op in ("after", "before"):
+            d = datetime.strptime(val, "%Y/%m/%d").replace(tzinfo=UTC)
+            ok = when >= d if op == "after" else when < d
+        else:
+            hay = (_header(m, "subject") + " " + m.get("snippet", "") + " " + _text_of(m["payload"]) + " " + _header(m, "from")).lower()
+            ok = val in hay
+        if bool(neg) == ok:
+            return False
+    return "SPAM" not in labels and "TRASH" not in labels
+
+
+def _shape(m: dict, fmt: str, headers: list[str]) -> dict:
+    out = {k: v for k, v in m.items() if k != "payload"}
+    if fmt == "minimal":
+        return out
+    if fmt == "metadata":
+        wanted = {h.lower() for h in headers}
+        out["payload"] = {"mimeType": m["payload"].get("mimeType"),
+                          "headers": [h for h in m["payload"].get("headers", []) if not wanted or h["name"].lower() in wanted]}  # fmt: skip
+        return out
+    out["payload"] = m["payload"]
+    return out
+
+
+def _b64(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+def gmail_message(id_: str, thread: str, sender: str, to: str, subject: str, body: str, when: datetime,
+                  labels=("INBOX", "UNREAD"), html: str | None = None, cc: str | None = None,
+                  attachments: list[tuple[str, str, int]] = (), extra_headers: dict | None = None) -> dict:  # fmt: skip
+    """A Gmail API message (format=full). `when` is the received time."""
+    hdrs = [{"name": "From", "value": sender}, {"name": "To", "value": to}, {"name": "Subject", "value": subject},
+            {"name": "Date", "value": when.strftime("%a, %d %b %Y %H:%M:%S +0000")}]  # fmt: skip
+    if cc:
+        hdrs.append({"name": "Cc", "value": cc})
+    for k, v in (extra_headers or {}).items():
+        hdrs.append({"name": k, "value": v})
+    text = {"partId": "0.0", "mimeType": "text/plain", "headers": [{"name": "Content-Type", "value": "text/plain; charset=UTF-8"}],
+            "body": {"size": len(body), "data": _b64(body)}}  # fmt: skip
+    parts = [text]
+    if html is not None:
+        parts = [{"partId": "0", "mimeType": "multipart/alternative", "body": {"size": 0},
+                  "parts": [text, {"partId": "0.1", "mimeType": "text/html", "body": {"size": len(html), "data": _b64(html)}}]}]  # fmt: skip
+    for i, (name, mime, size) in enumerate(attachments):
+        parts.append({"partId": str(i + 1), "mimeType": mime, "filename": name,
+                      "body": {"size": size, "attachmentId": f"att-{id_}-{i}"}})  # fmt: skip
+    payload = {"mimeType": "multipart/mixed", "headers": hdrs, "body": {"size": 0}, "parts": parts}
+    return {"id": id_, "threadId": thread, "labelIds": list(labels), "snippet": " ".join(body.split())[:120],
+            "internalDate": str(int(when.timestamp() * 1000)), "payload": payload}  # fmt: skip
 
 
 def _start(e: dict, tz: str) -> datetime:

@@ -19,6 +19,7 @@ import httpx
 
 from app.db.models import AccountStatus
 from app.integrations.google.calendar_api import AuthExpired, GoogleCalendarAPI
+from app.integrations.google.gmail_api import GmailAPI
 from app.integrations.google.errors import (
     AccountUnavailable,
     CalendarUnavailable,
@@ -26,10 +27,18 @@ from app.integrations.google.errors import (
     InvalidGrant,
     OAuthFlowError,
 )
-from app.integrations.google.oauth import OAUTH_ERRORS, GoogleOAuth, OAuthStateStore, load_client_config
+from app.integrations.google.oauth import (
+    OAUTH_ERRORS,
+    PERMISSIONS,
+    SCOPE_CALENDAR_READONLY,
+    SCOPE_GMAIL_READONLY,
+    GoogleOAuth,
+    OAuthStateStore,
+    load_client_config,
+)
 from app.integrations.google.tokens import GoogleTokens, TokenStore
 from app.services.accounts import AccountOut, AccountService
-from app.services.errors import ConflictError, InvalidOperationError
+from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
 
 logger = logging.getLogger(__name__)
 REFRESH_MARGIN = timedelta(seconds=60)
@@ -44,6 +53,7 @@ class GoogleConnector:
                  clock=lambda: datetime.now(UTC), api: GoogleCalendarAPI | None = None) -> None:  # fmt: skip
         self.settings, self.accounts, self.tokens, self.http, self.clock = settings, accounts, tokens, http, clock
         self.api = api or GoogleCalendarAPI(http)
+        self.gmail = GmailAPI(http)  # read-only; used only via GmailService (and the identity check)
         self.states = OAuthStateStore(clock)
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -61,15 +71,35 @@ class GoogleConnector:
 
     # ------------------------------------------------------------------ connect
 
-    def start(self, label: str, login_hint: str | None = None) -> tuple[str, datetime]:
+    def start(self, label: str, login_hint: str | None = None, permissions=("calendar",)) -> tuple[str, datetime]:
+        """Start connecting `label`, or add permissions to it (incremental authorisation).
+
+        If the account is already connected, only the newly requested permission is asked for, with
+        include_granted_scopes=true, so Google returns one token covering the old and new scopes and
+        the user doesn't reconnect Calendar.
+        """
         label = (label or "").strip().lower()
         if label not in self.settings.google_allowed_labels:
             if label == "personal":
                 raise InvalidOperationError("Connecting a personal Google account isn't enabled yet; only 'work' is.")
             raise InvalidOperationError(f"Label must be one of: {', '.join(self.settings.google_allowed_labels)}.")
+        perms = list(dict.fromkeys(p.strip().lower() for p in (permissions or ["calendar"]) if p and p.strip()))
+        unknown = [p for p in perms if p not in PERMISSIONS]
+        if unknown or not perms:
+            raise InvalidOperationError(f"Permissions must be from: {', '.join(PERMISSIONS)} (read-only).")
         oauth = self._oauth()  # raises GoogleNotConfigured before any state is created
-        pending, challenge = self.states.create(label)
-        return oauth.authorization_url(pending.state, challenge, login_hint), pending.created_at + self.states.ttl
+        existing = None
+        try:
+            existing = self.accounts.get(label)
+        except NotFoundError:
+            pass
+        incremental = bool(existing and existing.status not in (AccountStatus.DISCONNECTED, AccountStatus.REVOKED) and existing.has_credentials)
+        if incremental:
+            login_hint = login_hint or existing.email  # the same Google account
+        scopes = tuple(PERMISSIONS[p] for p in perms)
+        pending, challenge = self.states.create(label, scopes, incremental)
+        url = oauth.authorization_url(pending.state, challenge, login_hint, scopes, incremental)
+        return url, pending.created_at + self.states.ttl
 
     async def complete(self, state: str | None, code: str | None, error: str | None) -> AccountOut:
         pending = self.states.consume(state)  # CSRF check first, also for error responses
@@ -77,19 +107,27 @@ class GoogleConnector:
             code_ = error[:64]
             raise OAuthFlowError(code_, OAUTH_ERRORS.get(code_, f"Google returned an error ({code_}). Nothing was connected."))
         oauth = self._oauth()
-        tokens = await oauth.exchange_code(code or "", pending.code_verifier)
+        # If a requested permission is missing, nothing is stored: an existing connection keeps working.
+        tokens = await oauth.exchange_code(code or "", pending.code_verifier, required=pending.scopes)
+
+        async def give_up():
+            # Revoking a token revokes the user's whole grant to ALIS, so never do it while adding a
+            # permission to a working connection: that would also cut off Calendar.
+            if not pending.incremental:
+                await oauth.revoke(tokens.refresh_token or tokens.access_token)
+
         try:
-            cal = await self.api.get_calendar(tokens.access_token, "primary")
+            email, tz = await self._identity(tokens)
         except (CalendarUnavailable, AuthExpired) as exc:
-            await oauth.revoke(tokens.refresh_token or tokens.access_token)
-            raise OAuthFlowError("calendar_unavailable", f"Signed in, but couldn't read your primary calendar: {exc}") from None
-        email = str(cal.get("id") or "")
-        tz = _zone_or_none(cal.get("timeZone"))
+            await give_up()
+            raise OAuthFlowError("identity_unavailable", f"Signed in, but couldn't confirm which account this is: {exc}") from None
         try:
             account_id, is_new = self.accounts.prepare(pending.label, email)
         except (ConflictError, InvalidOperationError):
-            await oauth.revoke(tokens.refresh_token or tokens.access_token)
+            await oauth.revoke(tokens.refresh_token or tokens.access_token)  # a different Google user's grant
             raise
+        if tz is None and not is_new:
+            tz = self.accounts.get(account_id).timezone
         ref = credential_ref(account_id)
         self.tokens.put(ref, tokens)
         try:
@@ -98,8 +136,43 @@ class GoogleConnector:
             if is_new:
                 self.tokens.delete(ref)
             raise
-        logger.info("Connected Google %s account %s.", pending.label, out.id)
+        logger.info("Connected Google %s account %s (permissions: %s).", pending.label, out.id,
+                    ", ".join(k for k, v in out.permissions.items() if v))  # fmt: skip
         return out
+
+    async def _identity(self, tokens: GoogleTokens) -> tuple[str, str | None]:
+        """The account's email (and calendar timezone), using whichever read-only scope was granted."""
+        if SCOPE_GMAIL_READONLY in tokens.scopes:
+            profile = await self.gmail.profile(tokens.access_token)
+            email = str(profile.get("emailAddress") or "")
+            tz = None
+            if SCOPE_CALENDAR_READONLY in tokens.scopes:
+                tz = _zone_or_none((await self.api.get_calendar(tokens.access_token, "primary")).get("timeZone"))
+            return email, tz
+        cal = await self.api.get_calendar(tokens.access_token, "primary")
+        return str(cal.get("id") or ""), _zone_or_none(cal.get("timeZone"))
+
+    def disable_permission(self, selector: str, permission: str) -> AccountOut:
+        """Stop ALIS using one permission (e.g. Gmail) without touching the others.
+
+        Google can only revoke a whole grant, so the scope stays on Google's token until the account
+        is fully disconnected or access is removed at myaccount.google.com/permissions; ALIS itself
+        refuses to use a disabled permission from now on.
+        """
+        if permission not in PERMISSIONS:
+            raise InvalidOperationError(f"Unknown permission {permission!r}.")
+        acc = self.accounts.get(selector)
+        scope = PERMISSIONS[permission]
+        return self.accounts.set_scopes(acc.id, [s for s in acc.scopes if s != scope])
+
+    def require(self, account: AccountOut, permission: str) -> None:
+        if not account.permissions.get(permission):
+            what = {"calendar": "Calendar", "gmail": "Gmail"}[permission]
+            raise AccountUnavailable(
+                f"{what} access isn't connected for your {account.label} account. Allow read-only {what} access: "
+                f"/api/accounts/google/connect?label={account.label}&permissions={permission}",
+                status="permission_missing",
+            )
 
     # ------------------------------------------------------------------ tokens
 
@@ -135,6 +208,11 @@ class GoogleConnector:
                 self.accounts.set_status(account.id, AccountStatus.EXPIRED, str(exc))
                 raise CalendarUnavailable(f"Couldn't refresh access to your {account.label} account: {exc}", exc.code) from None
             await asyncio.to_thread(self.tokens.put, ref, new)
+            # Keep permissions in step with what Google still grants (never re-enable a disabled one).
+            current = self.accounts.get(account.id).scopes
+            still = [s for s in current if s in new.scopes]
+            if new.scopes and still != current:  # a refresh without a scope list changes nothing
+                self.accounts.set_scopes(account.id, still)
             if account.status != AccountStatus.CONNECTED:
                 self.accounts.set_status(account.id, AccountStatus.CONNECTED)
             return new.access_token

@@ -31,13 +31,23 @@ def connector(request: Request):
 class ConnectRequest(BaseModel):
     label: Literal["work", "personal"] = "work"
     login_hint: str | None = None  # optional email to preselect on Google's screen
+    # Read-only permissions to ask for. Adding one to a connected account asks Google only for
+    # the new one (incremental authorisation); existing permissions are kept.
+    permissions: list[Literal["calendar", "gmail"]] = ["calendar"]
 
 
 class ConnectStart(BaseModel):
     authorization_url: str
     label: str
     expires_at: datetime
-    instructions: str = "Open authorization_url in your browser and approve read-only calendar access."
+    permissions: list[str]
+    instructions: str = "Open authorization_url in your browser and approve the read-only access requested."
+
+
+class PermissionResult(BaseModel):
+    account: AccountOut
+    permission: str
+    note: str
 
 
 class DisconnectResult(BaseModel):
@@ -52,14 +62,20 @@ def list_accounts(request: Request):
 
 @router.post("/google/connect", response_model=ConnectStart)
 def start_connect(body: ConnectRequest, request: Request):
-    url, expires = connector(request).start(body.label, body.login_hint)
-    return ConnectStart(authorization_url=url, label=body.label, expires_at=expires)
+    perms = list(dict.fromkeys(body.permissions)) or ["calendar"]
+    url, expires = connector(request).start(body.label, body.login_hint, tuple(perms))
+    return ConnectStart(authorization_url=url, label=body.label, expires_at=expires, permissions=perms)
 
 
 @router.get("/google/connect", include_in_schema=True)
-def start_connect_redirect(request: Request, label: Annotated[Literal["work", "personal"], Query()] = "work"):
-    """Convenience for a browser: redirects straight to Google's consent screen."""
-    url, _ = connector(request).start(label)
+def start_connect_redirect(
+    request: Request, label: Annotated[Literal["work", "personal"], Query()] = "work",
+    permissions: Annotated[str, Query(pattern=r"^(calendar|gmail)(,(calendar|gmail))?$")] = "calendar",
+):  # fmt: skip
+    """Convenience for a browser: redirects straight to Google's consent screen.
+
+    `permissions=gmail` adds read-only Gmail to a connected account (Calendar is kept)."""
+    url, _ = connector(request).start(label, None, tuple(dict.fromkeys(permissions.split(","))))
     return RedirectResponse(url, status_code=303)
 
 
@@ -74,10 +90,11 @@ async def oauth_callback(
         return _page("ALIS couldn't connect the account", str(exc), 400)
     except GoogleError as exc:
         return _page("ALIS couldn't connect the account", str(exc), 503)
+    granted = [n for n, ok in (("Calendar", acc.permissions.get("calendar")), ("Gmail", acc.permissions.get("gmail"))) if ok]
     return _page(
         "Connected",
-        f"Your {acc.label} Google account {acc.email} is connected to ALIS with read-only calendar access. "
-        "You can close this tab.",
+        f"Your {acc.label} Google account {acc.email} is connected to ALIS with read-only access to: "
+        f"{', '.join(granted) or 'nothing'}. ALIS can't send, change or delete anything. You can close this tab.",
         200,
     )
 
@@ -91,6 +108,19 @@ def account_status(selector: str, request: Request):
 async def disconnect(selector: str, request: Request):
     acc, revoked = await connector(request).disconnect(selector)
     return DisconnectResult(account=acc, revoked_at_google=revoked)
+
+
+@router.post("/{selector}/permissions/{permission}/disconnect", response_model=PermissionResult)
+def disable_permission(selector: str, permission: Literal["calendar", "gmail"], request: Request):
+    """Stop ALIS using one permission (e.g. Gmail) while keeping the other.
+
+    This is enforced inside ALIS. Google grants an app's permissions together, so the only way to
+    withdraw them at Google is to disconnect the whole account (or remove ALIS at
+    myaccount.google.com/permissions). Re-enable with /google/connect?permissions=gmail."""
+    acc = connector(request).disable_permission(selector, permission)
+    return PermissionResult(account=acc, permission=permission, note=(
+        f"ALIS will no longer use {permission}. Google still lists the grant until you disconnect the account "
+        "or remove ALIS at https://myaccount.google.com/permissions."))  # fmt: skip
 
 
 @router.delete("/{selector}", response_model=DisconnectResult)

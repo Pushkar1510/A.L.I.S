@@ -29,7 +29,26 @@ from app.integrations.google.errors import GoogleNotConfigured, InvalidGrant, OA
 from app.integrations.google.tokens import GoogleTokens
 
 SCOPE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly"
-SCOPES = [SCOPE_CALENDAR_READONLY]
+SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+SCOPES = [SCOPE_CALENDAR_READONLY]  # default for a new connection
+# The only scopes ALIS ever requests: read-only, one per permission. No send/modify/compose scopes.
+PERMISSIONS = {"calendar": SCOPE_CALENDAR_READONLY, "gmail": SCOPE_GMAIL_READONLY}
+ALLOWED_SCOPES = frozenset(PERMISSIONS.values())
+_NOT_GRANTED = {
+    SCOPE_CALENDAR_READONLY: (
+        "Calendar read access wasn't granted (the box on Google's consent screen was unticked). Connect again "
+        "and allow 'See and download any calendar you can access'."
+    ),
+    SCOPE_GMAIL_READONLY: (
+        "Gmail read access wasn't granted (the box on Google's consent screen was unticked, or your administrator "
+        "blocks it). Nothing else changed. Connect Gmail again and allow 'View your email messages and settings'."
+    ),
+}
+
+
+def permissions_of(scopes) -> dict[str, bool]:
+    granted = set(scopes or [])
+    return {name: scope in granted for name, scope in PERMISSIONS.items()}
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
@@ -89,6 +108,8 @@ class PendingAuthorization:
     code_verifier: str
     label: str
     created_at: datetime
+    scopes: tuple[str, ...] = tuple(SCOPES)  # requested in this flow (must be granted)
+    incremental: bool = False  # adding a permission to an already connected account
 
 
 def pkce_pair() -> tuple[str, str]:
@@ -107,9 +128,9 @@ class OAuthStateStore:
         self._pending: dict[str, PendingAuthorization] = {}
         self._lock = threading.Lock()
 
-    def create(self, label: str) -> tuple[PendingAuthorization, str]:
+    def create(self, label: str, scopes=tuple(SCOPES), incremental: bool = False) -> tuple[PendingAuthorization, str]:
         verifier, challenge = pkce_pair()
-        p = PendingAuthorization(secrets.token_urlsafe(32), verifier, label, self.clock())
+        p = PendingAuthorization(secrets.token_urlsafe(32), verifier, label, self.clock(), tuple(scopes), incremental)
         with self._lock:
             self._expire()
             while len(self._pending) >= self.MAX_PENDING:
@@ -147,38 +168,44 @@ class GoogleOAuth:
     def __init__(self, client: ClientConfig, redirect_uri: str, http: httpx.AsyncClient, clock=lambda: datetime.now(UTC)):
         self.client, self.redirect_uri, self.http, self.clock = client, redirect_uri, http, clock
 
-    def authorization_url(self, state: str, code_challenge: str, login_hint: str | None = None) -> str:
+    def authorization_url(
+        self, state: str, code_challenge: str, login_hint: str | None = None, scopes=tuple(SCOPES),
+        incremental: bool = False,
+    ) -> str:  # fmt: skip
+        if not scopes or not set(scopes) <= ALLOWED_SCOPES:
+            raise ValueError("Only ALIS's read-only scopes may be requested.")
         params = {
             "response_type": "code",
             "client_id": self.client.client_id,
             "redirect_uri": self.redirect_uri,
-            "scope": " ".join(SCOPES),
+            "scope": " ".join(scopes),
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
             "access_type": "offline",  # a refresh token, so ALIS keeps working after an hour
             "prompt": "consent",
-            "include_granted_scopes": "false",
+            # Incremental authorisation: keep what this account already granted (e.g. Calendar) and add the new scope.
+            "include_granted_scopes": "true" if incremental else "false",
         }
         if login_hint:
             params["login_hint"] = login_hint
         return f"{AUTH_URL}?{urlencode(params)}"
 
-    async def exchange_code(self, code: str, code_verifier: str) -> GoogleTokens:
+    async def exchange_code(self, code: str, code_verifier: str, required=tuple(SCOPES)) -> GoogleTokens:
         if not code or len(code) > 2048:
             raise OAuthFlowError("invalid_request", "Google's response did not include a valid authorization code.")
         data = await self._post_token({
             "grant_type": "authorization_code", "code": code, "code_verifier": code_verifier,
             "redirect_uri": self.redirect_uri,
         })  # fmt: skip
-        tokens = self._parse(data, previous_refresh=None)
+        tokens = self._parse(data, previous_refresh=None, required=required)
         if not tokens.refresh_token:
             raise OAuthFlowError("no_refresh_token", "Google did not issue a refresh token; start the connection again.")
         return tokens
 
     async def refresh(self, refresh_token: str) -> GoogleTokens:
         data = await self._post_token({"grant_type": "refresh_token", "refresh_token": refresh_token})
-        return self._parse(data, previous_refresh=refresh_token)
+        return self._parse(data, previous_refresh=refresh_token, required=())
 
     async def revoke(self, token: str) -> bool:
         try:
@@ -208,19 +235,17 @@ class GoogleOAuth:
             raise OAuthFlowError("invalid_response", "Google's token response was not understood.")
         return body
 
-    def _parse(self, data: dict, previous_refresh: str | None) -> GoogleTokens:
+    def _parse(self, data: dict, previous_refresh: str | None, required=()) -> GoogleTokens:
         access, ttype, expires = data.get("access_token"), data.get("token_type"), data.get("expires_in")
         if not isinstance(access, str) or not access or str(ttype).lower() != "bearer":
             raise OAuthFlowError("invalid_response", "Google's token response was missing an access token.")
         if not isinstance(expires, int | float) or expires <= 0:
             raise OAuthFlowError("invalid_response", "Google's token response had no valid expiry.")
         granted = str(data.get("scope") or "").split()
-        if SCOPE_CALENDAR_READONLY not in granted:
-            # Granular consent: the user may untick the Calendar box on Google's screen.
-            raise OAuthFlowError(
-                "scope_not_granted",
-                "Calendar read access wasn't granted (the box on Google's consent screen was unticked). Connect again "
-                "and allow 'See and download any calendar you can access'.",
-            )
+        for scope in required:
+            if scope not in granted:
+                # Granular consent: the user may untick a box on Google's screen.
+                raise OAuthFlowError("scope_not_granted", _NOT_GRANTED.get(scope, "A requested permission wasn't granted."))
+        granted = [g for g in granted if g in ALLOWED_SCOPES]  # remember only ALIS's own read-only scopes
         refresh = data.get("refresh_token") if isinstance(data.get("refresh_token"), str) else previous_refresh
         return GoogleTokens(access, refresh, self.clock() + timedelta(seconds=float(expires)), granted)

@@ -92,6 +92,18 @@ class Settings(BaseSettings):
     calendar_upcoming_days: int = Field(default=7, ge=1, le=90)
     calendar_max_events: int = Field(default=250, ge=1, le=2500)  # across all pages of one query
 
+    # Phase 7: read-only Gmail. Email content is fetched on request, never stored.
+    gmail_max_results: int = Field(default=20, ge=1, le=100)  # per list/search request
+    gmail_briefing_scan: int = Field(default=40, ge=1, le=100)  # unread inbox messages examined
+    gmail_briefing_section_limit: int = Field(default=5, ge=1, le=50)
+    gmail_waiting_days: int = Field(default=7, ge=1, le=60)  # look-back for "waiting for response"
+    gmail_action_scan: int = Field(default=25, ge=1, le=100)
+    gmail_thread_max_messages: int = Field(default=50, ge=1, le=200)
+    gmail_fetch_concurrency: int = Field(default=5, ge=1, le=10)
+    # Names for people, used by chat ("emails from my manager"): {"manager": "name@company.com"}.
+    # Without an entry ALIS asks who you mean instead of guessing.
+    email_aliases: dict[str, str] = {}
+
     @field_validator("google_redirect_uri")
     @classmethod
     def loopback_redirect(cls, v: str) -> str:

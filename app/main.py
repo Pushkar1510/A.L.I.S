@@ -11,7 +11,7 @@ from app.agent.assistant import Assistant
 from app.agent.llm import LLMClient, OllamaClient
 import httpx
 
-from app.api.routes import accounts, calendar, chat, conversations, operations, reminders, scheduler, tasks
+from app.api.routes import accounts, calendar, chat, conversations, gmail, operations, reminders, scheduler, tasks
 from app.core.clock import Clock, system_clock
 from app.core import logging_safety
 from app.core.config import get_settings
@@ -27,6 +27,7 @@ from app.integrations.google.errors import (
 from app.integrations.google.tokens import TokenStore, make_token_store
 from app.services.accounts import AccountService
 from app.services.calendar import CalendarService
+from app.services.gmail import GmailService
 from app.scheduler.notifier import Notifier, NotifySendNotifier
 from app.scheduler.scheduler import ReminderScheduler, SchedulerConfig
 from app.services.container import Services
@@ -70,6 +71,7 @@ def create_app(
         )  # fmt: skip
         app.state.google = google
         app.state.calendar = CalendarService(google, app_clock, settings.timezone, settings)
+        app.state.gmail = GmailService(google, app_clock, settings.timezone, settings)  # Phase 7: read-only
         if run_scheduler:
             sched = ReminderScheduler(
                 db, app_clock, notifier or NotifySendNotifier(timeout=settings.notification_timeout_seconds),
@@ -87,6 +89,7 @@ def create_app(
             max_direct_action_chars=settings.max_direct_action_chars,
             notifications_active=_notifications_ready(app.state.scheduler),
             calendar=app.state.calendar,
+            gmail=app.state.gmail,
         )
         try:
             yield
@@ -99,7 +102,7 @@ def create_app(
         if database is None:
             db.dispose()
 
-    app = FastAPI(title=settings.app_name, version="0.6.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.7.0", lifespan=lifespan)
 
     def error(status: int, detail) -> JSONResponse:
         return JSONResponse(status_code=status, content={"status": "error", "detail": detail})
@@ -165,6 +168,7 @@ def create_app(
     app.include_router(scheduler.router)
     app.include_router(accounts.router)
     app.include_router(calendar.router)
+    app.include_router(gmail.router)
     return app
 
 

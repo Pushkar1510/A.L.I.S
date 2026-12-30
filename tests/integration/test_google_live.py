@@ -39,8 +39,11 @@ def _isolated_database():  # override the unit-test isolation: this test reads t
 
 def test_account_status(client):
     acc = client.get("/api/accounts/work").json()
-    print("account:", acc["email"], acc["status"], acc["timezone"], acc["scopes"])
-    assert acc["scopes"] == ["https://www.googleapis.com/auth/calendar.readonly"]
+    print("account:", acc["email"], acc["status"], acc["timezone"], acc["scopes"], acc["permissions"])
+    # Phase 7 may add gmail.readonly; whatever is granted must be read-only, and Calendar must stay.
+    assert "https://www.googleapis.com/auth/calendar.readonly" in acc["scopes"]
+    assert set(acc["scopes"]) <= {"https://www.googleapis.com/auth/calendar.readonly",
+                                  "https://www.googleapis.com/auth/gmail.readonly"}  # fmt: skip
 
 
 @pytest.mark.parametrize("path", ["today", "upcoming", "next", "availability"])
@@ -50,3 +53,46 @@ def test_reads(client, path):
           if r.status_code == 200 else r.json())  # fmt: skip
     assert r.status_code == 200
     assert r.json()["account"]["label"] == "work"
+
+
+# ------------------------------------------------------------------ Phase 7: Gmail (read-only)
+# Prints counts and categories only, never email content.
+
+
+@pytest.fixture
+def gmail(client):
+    acc = client.get("/api/accounts/work").json()
+    if not acc["permissions"].get("gmail"):
+        pytest.skip("Gmail isn't connected; open /api/accounts/google/connect?label=work&permissions=gmail (README).")
+    return client
+
+
+def test_gmail_status(gmail):
+    s = gmail.get("/api/gmail/work/status").json()
+    print("gmail status:", {k: s[k] for k in ("gmail", "calendar", "read_only")})
+    assert s["gmail"] and s["calendar"] and s["read_only"]
+
+
+@pytest.mark.parametrize("path", ["inbox?limit=5", "unread?limit=5", "briefing?per_section=3&scan=20", "action-items?limit=10"])
+def test_gmail_reads(gmail, path):
+    r = gmail.get(f"/api/gmail/work/{path}")
+    assert r.status_code == 200, r.json()
+    body = r.json()
+    assert body["account"]["label"] == "work"
+    if "messages" in body:
+        print(path, "messages:", len(body["messages"]), "categories:", sorted({m["category"] for m in body["messages"]}))
+    elif "sections" in body:
+        print(path, "examined:", body["unread_examined"], {s["title"]: s["total"] for s in body["sections"]})
+    else:
+        print(path, "examined:", body["examined"], "suggested actions:", len(body["items"]))
+
+
+def test_gmail_thread_and_message(gmail):
+    msgs = gmail.get("/api/gmail/work/inbox?limit=1").json()["messages"]
+    if not msgs:
+        pytest.skip("Inbox is empty.")
+    m = gmail.get(f"/api/gmail/work/messages/{msgs[0]['id']}")
+    t = gmail.get(f"/api/gmail/work/threads/{msgs[0]['thread_id']}")
+    assert m.status_code == 200 and t.status_code == 200
+    print("message:", m.json()["body_format"], "attachments:", len(m.json()["attachments"]),
+          "thread messages:", t.json()["message_count"])  # fmt: skip
