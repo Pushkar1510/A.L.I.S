@@ -95,3 +95,16 @@ def test_empty_model_reply_is_invalid():
     with client_for(FakeLLM(reply="<think>x</think>  ")) as c:
         r = c.post("/api/chat", json={"message": "hi"})
     assert r.status_code == 502
+
+
+def test_root_redirects_to_docs():
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    from .conftest import ScriptedLLM
+
+    with TestClient(create_app(llm=ScriptedLLM())) as c:
+        r = c.get("/", follow_redirects=False)
+        assert r.status_code == 307 and r.headers["location"] == "/docs"
+        assert c.get("/").status_code == 200  # /docs page

@@ -1,11 +1,14 @@
 """Application configuration, loaded from environment variables (prefix ALIS_) or a .env file."""
 
+import os
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -71,6 +74,47 @@ class Settings(BaseSettings):
     reminder_claim_lease_seconds: float = Field(default=120, ge=10)
     notification_urgency: Literal["low", "normal", "critical"] = "normal"
     notification_timeout_seconds: float = Field(default=10, gt=0, le=60)
+
+    # Phase 6: Google account + read-only Calendar. Secrets come only from the environment / .env
+    # (git-ignored) or a client-secrets JSON file kept outside the repository.
+    google_client_id: str | None = None
+    google_client_secret: SecretStr | None = None
+    google_client_secrets_file: Path | None = None  # the JSON downloaded from Google Cloud Console
+    google_redirect_uri: str = "http://127.0.0.1:8000/api/accounts/google/callback"
+    google_allowed_labels: list[str] = ["work"]  # personal accounts are not enabled yet
+    google_http_timeout_seconds: float = Field(default=20, gt=0, le=120)
+    # Where OAuth tokens are kept: GNOME Keyring (Secret Service), or a 0600 file in token_dir.
+    token_store: Literal["auto", "keyring", "file"] = "auto"
+    token_dir: Path = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "alis"
+    # Availability ("when am I free?") is computed within these local working hours.
+    calendar_workday_start: time = time(9, 0)
+    calendar_workday_end: time = time(18, 0)
+    calendar_upcoming_days: int = Field(default=7, ge=1, le=90)
+    calendar_max_events: int = Field(default=250, ge=1, le=2500)  # across all pages of one query
+
+    @field_validator("google_redirect_uri")
+    @classmethod
+    def loopback_redirect(cls, v: str) -> str:
+        u = urlsplit(v)
+        if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1") or not u.path.startswith("/"):
+            raise ValueError("google_redirect_uri must be an http loopback URL (127.0.0.1); ALIS is local-only.")
+        return v
+
+    @field_validator("google_allowed_labels")
+    @classmethod
+    def known_labels(cls, v: list[str]) -> list[str]:
+        bad = [x for x in v if x not in ("work", "personal")]
+        if bad:
+            raise ValueError(f"Unknown account labels: {bad}")
+        return v
+
+    @field_validator("token_dir")
+    @classmethod
+    def token_dir_outside_repo(cls, v: Path) -> Path:
+        v = v.expanduser().resolve()
+        if v == PROJECT_ROOT or PROJECT_ROOT in v.parents:
+            raise ValueError("token_dir must be outside the repository.")
+        return v
 
 
 @lru_cache

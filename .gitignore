@@ -9,3 +9,12 @@ data/
 *.db-shm
 *.sqlite
 *.sqlite3
+
+# Google OAuth: never commit client secrets or tokens (tokens live outside the repo anyway)
+client_secret*.json
+credentials*.json
+token*.json
+*.token
+tokens/
+.env.*
+!.env.example

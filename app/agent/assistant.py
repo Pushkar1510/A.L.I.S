@@ -60,6 +60,9 @@ from app.nlu.proposals import (
     build_proposal,
     finalize,
 )
+from app.integrations.google.errors import AccountUnavailable, CalendarUnavailable
+from app.nlu import calendar_replies as CR
+from app.nlu.calendar_query import parse_calendar_query
 from app.nlu.replies import fmt_date, render
 from app.services.errors import ConflictError, InvalidOperationError, NotFoundError
 from app.services.matching import is_full_match
@@ -95,7 +98,7 @@ class Assistant:
     def __init__(
         self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None,
         services=None, history_messages: int = 10, max_direct_action_chars: int = 400,
-        notifications_active: bool | Callable[[], bool] = False,
+        notifications_active: bool | Callable[[], bool] = False, calendar=None,
     ) -> None:  # fmt: skip
         self.llm = llm
         self.clock = clock
@@ -106,6 +109,8 @@ class Assistant:
         self.max_direct_action_chars = max_direct_action_chars
         # Whether the scheduler is running and can notify; only then do replies say a notification will come.
         self._notifications = notifications_active
+        # Phase 6: read-only calendar (CalendarService) or None. Nothing here can write to it.
+        self.calendar = calendar
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
     @property
@@ -223,6 +228,12 @@ class Assistant:
 
         if intent in _ACTION_INTENTS:
             return self._dispatch(cid, build_proposal(intent, title, res, self.timezone, now), now)
+        if intent == Intent.MODIFY_CALENDAR_EVENT:
+            # Enforced here, in code: no calendar write path exists, whatever the model says.
+            proposal = ActionProposal(intent=intent, timezone=self.timezone, status="unsupported")
+            return AssistantReply(CR.READ_ONLY, intent, cid, proposal)
+        if intent == Intent.QUERY_CALENDAR and self.calendar is not None:
+            return await self._calendar_query(cid, message, res, now)
         if intent == Intent.QUERY_CALENDAR:
             when = f" for {fmt_date(res.date, now.date())}" if res.date else ""
             proposal = ActionProposal(intent=intent, due_date=res.date, timezone=self.timezone, status="unsupported")
@@ -554,6 +565,49 @@ class Assistant:
                 rems = [r for r in S.list(since=start, until=end) if r.status != "cancelled" and r.scheduled_at < end]
                 return word, rems
         return None, S.list(upcoming_only=True)
+
+    # ------------------------------------------------------------------ Phase 6: calendar (read-only)
+
+    async def _calendar_query(self, cid: str, message: str, res: Resolution, now: datetime) -> AssistantReply:
+        intent, today = Intent.QUERY_CALENDAR, now.date()
+        q = parse_calendar_query(message, res, today)
+        accounts = self.calendar.connected()
+        if q.account_label:
+            chosen = [a for a in accounts if a.label == q.account_label]
+            if not chosen:
+                return AssistantReply(f"Your {q.account_label} Google account isn't connected, so I can't check that calendar.", intent, cid)
+        elif not accounts:
+            return AssistantReply(
+                "I'm not connected to your calendar yet. To connect your work Google account, open "
+                "http://127.0.0.1:8000/api/accounts/google/connect?label=work in your browser.", intent, cid,
+            )  # fmt: skip
+        elif len(accounts) > 1:
+            labels = " or ".join(a.label for a in accounts)
+            return AssistantReply(f"You have more than one calendar connected. Which one: {labels}? "
+                                  "Say, for example, “on my work calendar”.", intent, cid)  # fmt: skip
+        else:
+            chosen = accounts
+        acc = chosen[0]
+        C = self.calendar
+        try:
+            if q.kind == "next":
+                r = await C.next_event(acc.id)
+                text = CR.next_event(r, today)
+            elif q.kind == "availability":
+                r = await C.availability(acc.id, q.start, q.end)
+                text = CR.availability(r, q.span, today)
+            elif q.kind == "search":
+                r = await C.days(acc.id, q.start, q.end, q=q.keyword)
+                text = CR.event_list(r, q.span, today, keyword=q.keyword)
+            else:
+                r = await C.days(acc.id, q.start, q.end)
+                text = CR.event_list(r, q.span, today)
+        except (CalendarUnavailable, AccountUnavailable) as exc:
+            logger.warning("Calendar query failed for %s account: %s", acc.label, exc)
+            return AssistantReply(CR.unavailable(acc.label, exc), intent, cid, meta={"calendar_error": True})
+        except InvalidOperationError as exc:
+            return AssistantReply(f"{exc}", intent, cid)
+        return AssistantReply(text, intent, cid, data={"calendar": r.model_dump(mode="json"), "query": q.kind})
 
     # ------------------------------------------------------------------ model-backed replies
 

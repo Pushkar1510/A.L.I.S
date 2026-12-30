@@ -265,3 +265,56 @@ class Operation(Base):
         ),
         Index("ix_operations_owner_created", "owner_id", "created_at"),
     )
+
+
+# ------------------------------------------------------------------ Phase 6: external accounts
+
+
+class AccountProvider(StrEnum):
+    GOOGLE = "google"
+
+
+class AccountLabel(StrEnum):
+    WORK = "work"
+    PERSONAL = "personal"
+
+
+class AccountStatus(StrEnum):
+    CONNECTED = "connected"
+    EXPIRED = "expired"  # access token can't be refreshed right now (e.g. network); may recover
+    REVOKED = "revoked"  # Google rejected the refresh token: the user must reconnect
+    DISCONNECTED = "disconnected"  # the user disconnected it; tokens deleted
+    ERROR = "error"
+
+
+class ExternalAccount(Base):
+    """A connected third-party account (Google today). Holds NO secrets.
+
+    Tokens live in the OS keyring or a 0600 file outside the repository; `credential_ref` is
+    only the key under which they are stored.
+    """
+
+    __tablename__ = "external_accounts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # UUID
+    owner_id: Mapped[str] = mapped_column(String(64), default=DEFAULT_OWNER)
+    provider: Mapped[str] = mapped_column(String(16), default=AccountProvider.GOOGLE)
+    label: Mapped[str] = mapped_column(String(16))
+    email: Mapped[str | None] = mapped_column(String(320))
+    status: Mapped[str] = mapped_column(String(16), default=AccountStatus.CONNECTED)
+    credential_ref: Mapped[str | None] = mapped_column(String(128))
+    scopes: Mapped[list[str]] = mapped_column(JSON, default=list)
+    timezone: Mapped[str | None] = mapped_column(String(64))  # the primary calendar's zone
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    last_connected_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        _check("provider", AccountProvider),
+        _check("label", AccountLabel),
+        _check("status", AccountStatus),
+        # One account per label per provider, so "work" always selects exactly one account.
+        UniqueConstraint("owner_id", "provider", "label", name="uq_external_accounts_owner_provider_label"),
+        Index("ix_external_accounts_owner_status", "owner_id", "status"),
+    )

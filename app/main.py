@@ -5,14 +5,28 @@ from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.agent.assistant import Assistant
 from app.agent.llm import LLMClient, OllamaClient
-from app.api.routes import chat, conversations, operations, reminders, scheduler, tasks
+import httpx
+
+from app.api.routes import accounts, calendar, chat, conversations, operations, reminders, scheduler, tasks
 from app.core.clock import Clock, system_clock
+from app.core import logging_safety
 from app.core.config import get_settings
 from app.db.session import Database, StorageError
+from app.integrations.google.connector import GoogleConnector
+from app.integrations.google.errors import (
+    AccountUnavailable,
+    CalendarUnavailable,
+    GoogleNotConfigured,
+    OAuthFlowError,
+    ReadOnlyViolation,
+)
+from app.integrations.google.tokens import TokenStore, make_token_store
+from app.services.accounts import AccountService
+from app.services.calendar import CalendarService
 from app.scheduler.notifier import Notifier, NotifySendNotifier
 from app.scheduler.scheduler import ReminderScheduler, SchedulerConfig
 from app.services.container import Services
@@ -28,8 +42,10 @@ def _notifications_ready(sched: ReminderScheduler | None):
 def create_app(
     llm: LLMClient | None = None, clock: Clock | None = None, database: Database | None = None,
     notifier: Notifier | None = None, scheduler_enabled: bool | None = None,
+    google_transport: httpx.AsyncBaseTransport | None = None, token_store: TokenStore | None = None,
 ) -> FastAPI:  # fmt: skip
     settings = get_settings()
+    logging_safety.install()  # never log OAuth codes/states/tokens (e.g. in the access log)
     run_scheduler = settings.scheduler_enabled if scheduler_enabled is None else scheduler_enabled
 
     @asynccontextmanager
@@ -43,6 +59,17 @@ def create_app(
         app.state.llm = llm or OllamaClient(settings)
         app.state.services = services
         app.state.scheduler = None
+        # Phase 6: Google account + read-only calendar (tokens in the keyring or a 0600 file).
+        google_http = httpx.AsyncClient(
+            transport=google_transport, timeout=httpx.Timeout(settings.google_http_timeout_seconds, connect=10.0),
+            follow_redirects=False,
+        )  # fmt: skip
+        google = GoogleConnector(
+            settings, AccountService(db, app_clock), token_store or make_token_store(settings.token_store, settings.token_dir),
+            google_http, app_clock,
+        )  # fmt: skip
+        app.state.google = google
+        app.state.calendar = CalendarService(google, app_clock, settings.timezone, settings)
         if run_scheduler:
             sched = ReminderScheduler(
                 db, app_clock, notifier or NotifySendNotifier(timeout=settings.notification_timeout_seconds),
@@ -59,6 +86,7 @@ def create_app(
             history_messages=settings.chat_history_messages,
             max_direct_action_chars=settings.max_direct_action_chars,
             notifications_active=_notifications_ready(app.state.scheduler),
+            calendar=app.state.calendar,
         )
         try:
             yield
@@ -67,10 +95,11 @@ def create_app(
                 services.reminders.on_change = None
                 await app.state.scheduler.stop()
         await app.state.llm.aclose()
+        await google_http.aclose()
         if database is None:
             db.dispose()
 
-    app = FastAPI(title=settings.app_name, version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.6.0", lifespan=lifespan)
 
     def error(status: int, detail) -> JSONResponse:
         return JSONResponse(status_code=status, content={"status": "error", "detail": detail})
@@ -96,9 +125,33 @@ def create_app(
     async def invalid(_: Request, exc: InvalidOperationError) -> JSONResponse:
         return error(422, str(exc))
 
+    @app.exception_handler(GoogleNotConfigured)
+    async def google_not_configured(_: Request, exc: GoogleNotConfigured) -> JSONResponse:
+        return error(503, str(exc))
+
+    @app.exception_handler(OAuthFlowError)
+    async def oauth_failed(_: Request, exc: OAuthFlowError) -> JSONResponse:
+        return error(400, {"code": exc.code, "message": str(exc)})
+
+    @app.exception_handler(AccountUnavailable)
+    async def account_unavailable(_: Request, exc: AccountUnavailable) -> JSONResponse:
+        return error(404 if exc.not_found else 409, {"message": str(exc), "account_status": exc.status})
+
+    @app.exception_handler(CalendarUnavailable)
+    async def calendar_unavailable(_: Request, exc: CalendarUnavailable) -> JSONResponse:
+        return error(502, {"message": str(exc), "reason": exc.reason, "retrieved": False})
+
+    @app.exception_handler(ReadOnlyViolation)
+    async def read_only(_: Request, exc: ReadOnlyViolation) -> JSONResponse:
+        return error(403, str(exc))
+
     @app.exception_handler(StorageError)
     async def storage(_: Request, exc: StorageError) -> JSONResponse:
         return error(503, str(exc))
+
+    @app.get("/", include_in_schema=False)
+    async def root() -> RedirectResponse:
+        return RedirectResponse("/docs")
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -110,6 +163,8 @@ def create_app(
     app.include_router(conversations.router)
     app.include_router(operations.router)
     app.include_router(scheduler.router)
+    app.include_router(accounts.router)
+    app.include_router(calendar.router)
     return app
 
 

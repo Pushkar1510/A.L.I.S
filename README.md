@@ -1,7 +1,8 @@
 # ALIS: Adaptive Learning and Intelligence System
 
 ALIS is a local AI office assistant. It runs a FastAPI backend with a local model through Ollama
-(`qwen3.5:4b`) and stores tasks, reminders and conversations in SQLite. The model classifies
+(`qwen3.5:4b`) and stores tasks, reminders and conversations in SQLite. It can read (never change)
+the Google Calendar of a connected work account. The model classifies
 requests and words replies. Python decides everything else: dates, validation, which database
 operation runs, and whether it runs at all.
 
@@ -52,13 +53,18 @@ ReminderScheduler (app/scheduler/)  asyncio task in the same process
 - **Local data changes happen straight away and can be undone.** A complete, valid request to
   create, update, complete or cancel a task, or to create or change a reminder, is executed
   immediately and written to the history. **Deleting a task always asks for a "yes" first.**
-  Email and calendar requests remain proposals only.
+  Email requests and requests to create calendar events remain proposals only.
 - **ALIS never guesses which task you mean.** It acts on its own only when exactly one record
   contains every word you used. Several matches, or a partial match, produce a numbered list
   to choose from.
 - **Reminders are delivered as GNOME desktop notifications** by a scheduler inside the API
   process. A reminder is marked `delivered` only after the notification server accepted it.
   ALIS never says one was shown unless that's recorded.
+- **Google Calendar is read-only, enforced in code.** The OAuth scope is `calendar.readonly`. The
+  only Google client (`app/integrations/google/calendar_api.py`) refuses any request except
+  calendar reads and the free/busy query. Requests to change, cancel or answer a meeting get a
+  fixed refusal. The model never calls Google: it only labels a message as a calendar
+  question, and Python decides what to fetch and writes the answer from the fetched data.
 - **Untrusted text can't change data.** Summarising an email never runs operations. Any message
   longer than `ALIS_MAX_DIRECT_ACTION_CHARS` needs an explicit "yes" before it can change data.
 
@@ -73,6 +79,7 @@ connection uses WAL mode, foreign keys enabled and a 15-second busy timeout.
 | `messages` | chat history | `conversation_id` → conversations (cascade), `role` (user/assistant), `content`, `intent`, `metadata` JSON, `request_id` (unique per conversation) |
 | `tasks` | to-dos | `title`, `description`, `status` (pending/in_progress/completed/cancelled), `priority` (low/normal/high/urgent), `due_date` + `due_time` (local) + `timezone`, `due_at` (UTC), `completed_at`, `request_id` |
 | `reminders` | scheduled reminders | `task_id` → tasks (SET NULL on delete), `title`, `scheduled_at` (UTC, moves when snoozed) + `timezone`, `original_scheduled_at`, `status` (pending/delivering/delivered/dismissed/cancelled/missed/failed), `next_attempt_at`, `attempts`, `last_error`, `claimed_at`, `delivered_at`, `dismissed_at` |
+| `external_accounts` | connected Google accounts (Phase 6) | `id` (UUID), `provider` (google), `label` (work/personal, unique per provider), `email`, `status` (connected/expired/revoked/disconnected/error), `credential_ref` (the key in the token store, **not** a token), `scopes`, `timezone` (calendar's), `last_error`, `created_at`, `last_connected_at` |
 | `reminder_deliveries` | delivery audit trail (Phase 5) | `reminder_id` → reminders (cascade), `attempt`, `outcome` (delivered/failed/interrupted/missed), `error`, `notification_id` (from GNOME), `due_at`, `started_at`, `finished_at` |
 | `pending_proposals` | clarifications awaiting an answer | `conversation_id` → conversations, `intent`, `payload` (validated JSON), `missing_fields`, `status` (pending/consumed/expired/cancelled), `created_at`, `expires_at` |
 | `operations` | audit log and undo | `entity_type`, `entity_id`, `action` (create/update/complete/cancel/delete/snooze/dismiss), `before`/`after` JSON snapshots, `undone_at` |
@@ -358,6 +365,168 @@ what actually happened.
 Automated tests turn the scheduler off (`tests/conftest.py`) and use a fake notifier, so they
 never show real notifications. `uv run pytest -m desktop -s` shows two real ones.
 
+## Google Calendar (read-only)
+
+ALIS connects to your **work** Google Workspace account and reads its primary calendar. It
+only reads. Connecting a personal account is designed in (labels, per-account tokens,
+explicit selection) but switched off for now (`ALIS_GOOGLE_ALLOWED_LABELS=["work"]`).
+
+### What you do in Google Cloud Console (once)
+
+ALIS can't do these steps for you, and doesn't need admin rights to try them. Whether they
+work depends on your organisation's policies; see [Troubleshooting](#troubleshooting-workspace-restrictions).
+
+1. **Create or choose a project.** Go to https://console.cloud.google.com, select a project or
+   create one. If your organisation lets you, create it inside your Workspace organisation.
+2. **Enable the Google Calendar API.** Open *APIs & Services → Library*, search "Google Calendar
+   API", and click *Enable*.
+3. **Configure the consent screen.** Open *Google Auth Platform* (older consoles: *APIs &
+   Services → OAuth consent screen*):
+   - App name, for example `ALIS`, and your email as the support and contact email.
+   - **Audience:** choose *Internal* if the project belongs to your Workspace organisation, so
+     only your organisation's users can use it and there's no review. Otherwise choose
+     *External*, leave it in *Testing*, and add your work email under *Test users*.
+   - **Data access (scopes):** add only `https://www.googleapis.com/auth/calendar.readonly`.
+4. **Create the OAuth client.** Open *Clients → Create client* and choose application type
+   **Desktop app**. Name it, for example `ALIS desktop`.
+   - **Redirect URIs:** a Desktop app client needs none. Google allows loopback redirects
+     (`http://127.0.0.1:<port>/…`) for it automatically.
+   - If you use a *Web application* client instead, add exactly
+     `http://127.0.0.1:8000/api/accounts/google/callback` under *Authorised redirect URIs*.
+5. **Get the credentials.** Copy the *Client ID* and *Client secret*, or download the JSON.
+   **Keep it outside this repository**, for example in `~/.config/alis/client_secret.json`
+   with `chmod 600`.
+
+### What you configure in ALIS
+
+In `.env` (git-ignored; `.env.example` has placeholders only), set either:
+
+```bash
+ALIS_GOOGLE_CLIENT_ID=<your client id>.apps.googleusercontent.com
+ALIS_GOOGLE_CLIENT_SECRET=<your client secret>
+```
+
+or:
+
+```bash
+ALIS_GOOGLE_CLIENT_SECRETS_FILE=/home/you/.config/alis/client_secret.json
+```
+
+`ALIS_GOOGLE_REDIRECT_URI` defaults to `http://127.0.0.1:8000/api/accounts/google/callback`.
+If you run uvicorn on another port, change it to match. ALIS refuses any redirect URI that
+isn't an `http://127.0.0.1`/`localhost` address.
+
+### Connecting your work account (manual test procedure)
+
+1. Start ALIS from your desktop session: `uv run uvicorn app.main:app` (it binds to 127.0.0.1).
+2. Open http://127.0.0.1:8000/api/accounts/google/connect?label=work in your browser on the
+   same computer. Alternatively,
+   `curl -s -X POST 127.0.0.1:8000/api/accounts/google/connect -H 'content-type: application/json' -d '{"label":"work"}'`
+   returns an `authorization_url` to open.
+3. Sign in with your **work** account. Google shows "See and download any calendar you can
+   access". Allow it, and make sure that box is ticked.
+4. Google redirects back to ALIS, which shows "Connected: your work Google account … is
+   connected".
+5. Check it: `curl -s 127.0.0.1:8000/api/accounts/work` should show `"status": "connected"`, your
+   email, the calendar timezone and the single read-only scope.
+6. Query it:
+
+   ```bash
+   curl -s 127.0.0.1:8000/api/calendar/work/today
+   curl -s '127.0.0.1:8000/api/calendar/work/upcoming?days=7'
+   curl -s 127.0.0.1:8000/api/calendar/work/next
+   curl -s '127.0.0.1:8000/api/calendar/work/search?q=engineering'
+   curl -s '127.0.0.1:8000/api/calendar/work/availability?start=2027-01-04'
+   curl -s -X POST 127.0.0.1:8000/api/chat -H 'content-type: application/json' -d '{"message": "What meetings do I have today?"}'
+   ```
+
+7. Compare with Google Calendar in the browser. The events, times, all-day events, attendees
+   and links should match.
+8. Optional automated read-only check against the real account: `uv run pytest -m google -s`.
+9. **Disconnect:** `curl -s -X POST 127.0.0.1:8000/api/accounts/work/disconnect`. This revokes
+   the grant at Google, deletes the stored tokens and marks the account `disconnected`. You can
+   also remove access at https://myaccount.google.com/permissions.
+
+### What ALIS does automatically
+
+- **The OAuth flow.** It builds a random `state` (single use, valid for 10 minutes) and a PKCE
+  S256 challenge, and requests only `calendar.readonly` with offline access.
+- **The callback.** It checks `state`, exchanges the code with the PKCE verifier, and checks
+  that the calendar scope was really granted. It reads your primary calendar's id, which is
+  your email, and its timezone. No extra scopes are needed for that.
+- **Token storage.** Tokens go into **GNOME Keyring** (Secret Service, item "ALIS Google
+  OAuth"). With no keyring, or `ALIS_TOKEN_STORE=file`, they go to
+  `~/.local/share/alis/tokens/*.json`, files `0600` in a `0700` directory. They're never
+  stored in the repository or the database: the database holds only a reference.
+- **Token refresh.** Access tokens are refreshed shortly before they expire, and once more
+  after an unexpected 401, with a lock per account.
+  - If Google rejects the refresh token (revoked, password change, or the 7-day limit for
+    *External/Testing* apps), the account becomes `revoked` and its tokens are deleted.
+    Reconnect it with the same link.
+  - A network failure during refresh marks it `expired`. It recovers on the next success.
+- **Safety.** Tokens, codes, the verifier and the client secret never appear in API responses.
+  The access log and HTTP client logs redact `code`, `state` and token parameters. Account
+  routes refuse non-loopback clients.
+
+### Calendar API
+
+Every calendar route names the account (`work`, or the account's id). Times are in the
+calendar's timezone, and each response carries `account` and `timezone`.
+
+| Endpoint | What it returns |
+|---|---|
+| `GET /api/accounts` | connected accounts: no secrets, only `has_credentials` |
+| `GET /api/accounts/{work or id}` | status of one account |
+| `POST /api/accounts/google/connect` `{"label":"work"}` | `authorization_url` to open |
+| `GET /api/accounts/google/connect?label=work` | redirects the browser to Google |
+| `GET /api/accounts/google/callback` | Google redirects here (`state`/`code` checked) |
+| `POST /api/accounts/{work}/disconnect` (or `DELETE /api/accounts/{work}`) | revokes, deletes tokens |
+| `GET /api/calendar/{account}/today` | today's events, including all-day ones and those crossing midnight |
+| `GET /api/calendar/{account}/events?start=&end=` | events on the local dates start–end |
+| `GET /api/calendar/{account}/upcoming?days=7&limit=` | from now, sorted. Follows Google's pages up to `ALIS_CALENDAR_MAX_EVENTS`; `truncated` says if there are more. |
+| `GET /api/calendar/{account}/next` | the next timed meeting (declined ones skipped) and the current one |
+| `GET /api/calendar/{account}/search?q=&start=&end=` | keyword search; default range today + 30 days (no history unless asked) |
+| `GET /api/calendar/{account}/availability?start=&end=&min_minutes=15` | busy periods and free gaps within working hours, Mon–Fri |
+
+Errors:
+- **404:** no account with that label.
+- **409:** the account is disconnected or revoked; reconnect it.
+- **422:** bad input.
+- **502:** Google couldn't be reached or refused. The body has `"retrieved": false` and no
+  data, so free time is never claimed when busy times couldn't be read.
+- **503:** OAuth isn't configured.
+
+There are **no** POST, PUT, PATCH or DELETE calendar routes.
+
+### In chat
+
+| You say | ALIS does |
+|---|---|
+| "What meetings do I have today?" | lists today's events from the work calendar, in order, with times, location, attendees and link |
+| "When am I free tomorrow?" | free periods from Google's free/busy data, within working hours |
+| "Do I have any meetings with the engineering team this week?" | searches "engineering team" from today to Sunday |
+| "What is my next meeting?" | the next timed event, and the current one if a meeting is in progress |
+| "… on my work calendar" | selects the account by label. Needed once more than one account is connected. |
+| "Cancel / move / accept / decline … meeting" | refuses: "I can only read your calendar right now…" Nothing is sent to Google. |
+
+If the calendar can't be read, ALIS says "I couldn't retrieve your work calendar: <reason>. I
+haven't guessed what's on it." It never answers from the model's imagination.
+
+### Troubleshooting Workspace restrictions
+
+ALIS never tries to get around your organisation's policies. If one blocks it, the error is
+shown as Google reports it.
+
+| Error | Meaning | Who can fix it |
+|---|---|---|
+| `admin_policy_enforced` | Your Workspace admin blocks unconfigured third-party apps or the Calendar API | **An administrator.** In the Admin console go to *Security → Access and data control → API controls → Manage third-party app access*, add the app by its **OAuth client ID**, and set it to *Trusted* or *Limited* with Calendar access. You'll need to give them the client ID. |
+| `org_internal` | The consent screen is *Internal* to a different organisation than your account's | Create the client in a project inside your organisation, or use *External* with you as a test user |
+| `access_denied` | You or a policy declined consent | Try again, and allow calendar access |
+| `scope_not_granted` | The calendar box was unticked on the consent screen | Connect again and tick it |
+| `accessNotConfigured` | The Calendar API isn't enabled in the Cloud project | Enable it (step 2 above) |
+| Account turns `revoked` after about 7 days | *External* app in *Testing* mode: Google expires its refresh tokens | Reconnect, or use an *Internal* consent screen |
+| Can't create a Cloud project | Your organisation restricts project creation | Ask IT to create one, or use a personal Cloud project with an *External* consent screen if policy allows |
+
 ## Model benchmark
 
 See [benchmarks/REPORT.md](benchmarks/REPORT.md). `qwen3.5:4b` was selected for reliability,
@@ -383,4 +552,14 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
 - **Undo covers one change at a time** and only while it's still safely reversible. There's no
   redo.
 - **History context for ordinary chat** is the last 10 messages, with no summarisation.
-- **Email and calendar** aren't connected. Those requests return proposals or drafts only.
+- **Email isn't connected.** Those requests return drafts only.
+- **The calendar is read-only and uses the primary calendar only.** Other calendars in your
+  list, and shared calendars, aren't queried. Creating, editing, cancelling or responding to
+  events isn't possible.
+- **Only the work account can be connected**, one account per label.
+- **OAuth sign-in starts over if ALIS restarts during it.** The 10-minute sign-in state is
+  kept in memory only.
+- **Availability uses fixed working hours, Mon–Fri** (`ALIS_CALENDAR_WORKDAY_START/END`). Local
+  holidays aren't known. Busy times are exactly what Google's free/busy query returns.
+- **Chat searches use Google's keyword matching** (`q`), which covers titles, descriptions,
+  locations and attendees.

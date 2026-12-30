@@ -30,6 +30,8 @@ class Intent(StrEnum):
     # Phase 5: delivered reminders
     SNOOZE_REMINDER = "snooze_reminder"
     DISMISS_REMINDER = "dismiss_reminder"
+    # Phase 6: changing external calendar data. Always refused in code (read-only phase).
+    MODIFY_CALENDAR_EVENT = "modify_calendar_event"
 
 
 # Intents that change stored data.
@@ -59,6 +61,17 @@ _RULES: list[tuple[Intent, re.Pattern[str]]] = [
     (Intent.CREATE_REMINDER, re.compile(rf"\bremind\s+me\b|\b(?:set|create|add|make)\b{_S}\b(?:reminder|alarm)\b", re.I)),
     (Intent.SUMMARIZE_EMAIL, re.compile(rf"\b(?:summari[sz]e|tl;?dr|recap)\b{_S}\b(?:e-?mails?|mail|thread)\b", re.I)),
     (Intent.DRAFT_EMAIL, re.compile(rf"\b(?:draft|write|compose|reply\s+to|respond\s+to)\b{_S}\be-?mail\b", re.I)),
+    # Changing/answering existing calendar events (not tasks or reminders, matched above).
+    (
+        Intent.MODIFY_CALENDAR_EVENT,
+        re.compile(
+            rf"^(?!.*\b(?:tasks?|to-?dos?|reminders?)\b)(?:.*?)"
+            rf"(?:\b(?:cancel|delete|remove|move|reschedule|postpone|push\s+back|shift|edit|update|change|rename|extend|shorten)\b{_S}\b(?:meetings?|events?|calls?|appointments?|invites?|invitations?|1:1|one-on-one|syncs?|stand-?ups?|catch-?ups?|interviews?|demos?)\b"
+            rf"|\b(?:accept|decline|reject|rsvp|respond\s+to|reply\s+to)\b{_S}\b(?:meetings?|events?|invites?|invitations?)\b"
+            rf"|\b(?:add|invite|remove)\b{_S}\b(?:to|from)\b{_S}\b(?:meetings?|events?|calls?|syncs?|invites?)\b)",
+            re.I,
+        ),
+    ),
     (
         Intent.CREATE_CALENDAR_EVENT,
         re.compile(
@@ -100,8 +113,9 @@ _RULES: list[tuple[Intent, re.Pattern[str]]] = [
     (
         Intent.QUERY_CALENDAR,
         re.compile(
-            rf"\b(?:what(?:'s|\s+is)?|do\s+i\s+have|show|check|any)\b{_S}\b(?:calendar|agenda|meetings?|schedule)\b"
-            r"|\bam\s+i\s+(?:free|busy|available)\b",
+            rf"\b(?:what(?:'s|\s+is)?|do\s+i\s+have|show|check|any|list|when)\b{_S}\b(?:calendar|agenda|meetings?|schedule|events?)\b"
+            r"|\bam\s+i\s+(?:free|busy|available)\b|\bnext\s+(?:meeting|event|call)\b"
+            r"|\bfree\s+(?:time|slots?|periods?)\b|\b(?:my\s+)?availability\b",
             re.I,
         ),
     ),

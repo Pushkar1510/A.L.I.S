@@ -11,6 +11,7 @@ dependencies = [
     "pydantic-settings>=2.3",
     "sqlalchemy>=2.0",
     "alembic>=1.13",
+    "keyring>=25",
 ]
 
 [dependency-groups]
@@ -26,8 +27,9 @@ testpaths = ["tests"]
 markers = [
     "integration: requires a running Ollama instance",
     "desktop: shows real GNOME notifications (needs the user's desktop session)",
+    "google: reads a real connected Google account (run after connecting; read-only)",
 ]
-addopts = "-m 'not integration and not desktop'"
+addopts = "-m 'not integration and not desktop and not google'"
 
 [tool.uv]
 package = false
