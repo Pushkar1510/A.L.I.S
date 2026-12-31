@@ -74,7 +74,13 @@ def test_real_executor_sends_once_with_correct_threading(sender, google, kind):
     assert out["result"]["action"] == f"email.{kind}" and out["result"]["simulated"] is False
     assert len(google.sent) == 1 and len(sends(google)) == 1
     s = google.sent[0]
-    assert s["message_id"] == a["payload"]["message"]["message_id"] == f"<alis.send.{a['id']}@corp.example>"
+    # The signed payload keeps ALIS's own id; Gmail replaced it on the draft, and what went out
+    # carries Gmail's id, the one reported (and recorded before the send).
+    assert a["payload"]["message"]["message_id"] == f"<alis.send.{a['id']}@corp.example>"
+    # What went out carries yet another Gmail id (Gmail replaces it again at send).
+    assert s["message_id"].endswith("@mail.gmail.com>") and "alis.send" not in s["message_id"]
+    assert out["result"]["message_id_header"] != s["message_id"]
+    assert out["result"]["alis_message_id"] == a["payload"]["message"]["message_id"]
     sent = sent_message(google)
     hdrs = {h["name"]: h["value"] for h in sent["payload"]["headers"]}
     if kind == "reply":
@@ -341,6 +347,7 @@ def test_execution_is_audited_append_only(sender, google):
     approve_run(sender, a)
     ctl = sender.app.state.drafts.approvals
     events = [e.event for e in ctl.audit_trail(approval_id=a["id"])]
-    assert events == ["execution_succeeded", "execution_started", "approval_granted", "approval_requested", "action_proposed"]
+    assert events == ["execution_succeeded", "send_prepared", "execution_started", "approval_granted",
+                      "approval_requested", "action_proposed"]  # fmt: skip
     assert events.count("execution_started") == 1
     assert not any("Pricing is 42" in str(e.details) for e in ctl.audit_trail(approval_id=a["id"]))

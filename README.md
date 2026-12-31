@@ -741,8 +741,9 @@ and `POST /api/approvals/{id}/reconcile` (`{"confirm": true}`).
   *It did not happen* on the review page, or `/resolve`. `/reconcile` asks the executor.
 - **Idempotency for future executors:** every request has a stable `idempotency_key`
   (`alis-<approval id>`) passed to the executor. A real executor must make a repeat with the same
-  key harmless (Calendar: a client-chosen event id; Gmail: a deterministic `Message-ID` that
-  `reconcile` can look for in Sent). The simulated executor returns the key and reconciles as
+  key harmless (Calendar: a client-chosen event id). Gmail has no such key and replaces a client's
+  `Message-ID`, so the Gmail executor instead records Gmail's own ids before its single send, and
+  `reconcile` looks for those. The simulated executor returns the key and reconciles as
   `unknown`.
 
 ### Approval key
@@ -929,15 +930,17 @@ simulated. Set it to `true` in `.env` and restart when you want approved drafts 
    a body hash, never the content).
 2. **Look**: `GET /api/gmail/work/drafts/{draft_id}`, or *"show me the draft"*.
 3. **Prepare the send**: `POST /api/gmail/work/drafts/{draft_id}/send`, or *"send this email"*. This
-   only creates an approval bound to the account, To, Cc, Bcc, subject, exact body, draft id and a
-   deterministic Message-ID (`<alis.send.<approval id>@<your domain>>`). Chat then gives you the
+   only creates an approval bound to the account, To, Cc, Bcc, subject, exact body and draft id (it
+   also carries ALIS's own Message-ID, `<alis.send.<approval id>@<your domain>>`, which Gmail
+   replaces; see below). Chat then gives you the
    review link; replying "yes", "approved" or "send it" in chat does nothing.
 4. **Review and approve** at `/approvals/{id}` (the complete message and every recipient), then
    **run it** there or with `POST /api/approvals/{id}/approve` and `/execute`.
 
 When it runs, ALIS re-reads the draft and refuses (nothing sent) if anything differs from what you
-approved, rewrites it with exactly the approved content and Message-ID, and calls Gmail's
-`drafts.send` once. A draft with attachments or without a plain-text part can't be sent through
+approved, rewrites it with exactly the approved content, reads it back and verifies every field
+again, records the Message-ID Gmail assigned (before sending), and calls Gmail's `drafts.send`
+once. A draft with attachments or without a plain-text part can't be sent through
 ALIS. The only code that can call Gmail's send is the approval controller's executor
 (`app/services/gmail_send.py`); `app/integrations/google/gmail_write.py` allows only drafts
 (create, get, update, send) and has no `messages.send`.
@@ -945,18 +948,85 @@ ALIS. The only code that can call Gmail's send is the approval controller's exec
 ### Duplicate sends and uncertain outcomes
 
 - **What Google guarantees:** Gmail removes a draft when it is sent, so one draft can't be sent
-  twice. Gmail has no idempotency key for sending and doesn't promise to keep a client's
-  Message-ID, so **ALIS can't guarantee exactly-once delivery**. It guarantees at most one send
+  twice. Gmail has no idempotency key for sending and doesn't keep a client's Message-ID, so
+  **ALIS can't guarantee exactly-once delivery**. It guarantees at most one send
   *attempt* per approval and per draft, and never retries.
 - Only one send per draft can be in flight (`executing` or `outcome_unknown`) at a time, enforced in
   the claim transaction and by the database's unique index; editing the draft doesn't get around it.
 - Anything that fails before the send request goes out, and any refusal by Google (4xx), is
   `failed`: nothing was sent. A timeout, lost connection or 5xx *after* the request was sent is
   `outcome_unknown` ("may have happened"); it's never retried automatically.
-- **Reconcile** (`POST /api/approvals/{id}/reconcile`) checks Gmail: *happened* if a message in Sent
-  carries the approval's Message-ID (or the draft's message is now SENT); *did not happen* only if
-  the draft still exists, unsent, at least 10 minutes after the attempt began; otherwise it stays
-  unknown, and you decide with *It happened* / *It did not happen* after checking Sent yourself.
+- **Reconcile** (`POST /api/approvals/{id}/reconcile`) runs only when you ask. It is read-only, never
+  resends, and works the same after a restart. Startup recovery only marks an interrupted send
+  `outcome_unknown`. See "How an uncertain send is reconciled" below. If the result stays unknown,
+  check Gmail's Sent folder yourself and record what happened with *It happened* / *It did not
+  happen*.
+
+### Gmail replaces the Message-ID
+
+Gmail replaces the `Message-ID` header that ALIS puts on a draft with one of its own (for example
+`<CA…@mail.gmail.com>`) whenever the draft is created or updated. The first controlled live send
+found this: ALIS required its own id to survive, so it refused, and nothing was sent. Now:
+
+- ALIS doesn't rely on its own Message-ID surviving. After rewriting the draft it reads it back
+  and verifies independently, field by field, everything you approved: account, sender, To, Cc,
+  Bcc, subject, exact body, no attachments, the draft id, and for replies and forwards the original
+  message, thread and reply headers.
+- It then reads the Message-ID Gmail assigned to that exact version. It must be a single,
+  well-formed id, or nothing is sent.
+- **Before sending**, ALIS records that Message-ID and the draft's Gmail message id in an
+  append-only `send_prepared` audit event, tied to the approval, account and draft. The event holds
+  identifiers only, never the body, tokens or credentials. If it can't be recorded, nothing is sent.
+  The signed approval is never changed afterwards to add these ids.
+- **Gmail replaces the ids again when it sends.** The second live send confirmed it: the sent copy
+  had a new Message-ID *and* a new Gmail message id, and the draft's message was gone. So no
+  Message-ID, ALIS's or Gmail's, is proof that an email was sent. ALIS still never retries a send,
+  and exactly-once delivery still isn't guaranteed.
+
+### How an uncertain send is reconciled
+
+ALIS reads the thread recorded before the send (`format=raw`, read-only) and decodes each message with
+the same parser used to check the draft.
+
+**Confirmed sent** only if the recorded draft no longer exists (Gmail removes a draft when it sends
+it) and exactly one message in that thread meets all of these:
+- it is labelled SENT and not DRAFT;
+- Gmail's `internalDate` for it is no earlier than the start of the attempt, minus 30 seconds for
+  clock differences. The start is the approval's first `execution_started` audit event. A message
+  with no usable date, or from before the attempt, never counts;
+- the sender matches;
+- To, Cc and Bcc are exactly the approved sets (a Bcc that Gmail doesn't show counts as a mismatch);
+- the subject matches;
+- the body matches after canonicalisation: CRLF and CR become LF, and at most one trailing newline is
+  dropped. Any other difference, such as whitespace, a word, a number, a date or a truncation, is a
+  mismatch;
+- it has no attachments or HTML;
+- it follows the rules for its action:
+  - **Reply or reply-all:** it is in the original's conversation, with In-Reply-To and References
+    exactly as approved.
+  - **Forward:** it is in its own new thread, has no reply headers, and contains the forwarded
+    original. A message in the original's thread is never evidence for a forward.
+  - **New email:** it has no reply headers.
+
+In addition, no message in the thread may be labelled both SENT and DRAFT.
+
+**Confirmed not sent** only if no message matches, the same draft still exists holding the same
+recorded message, it is still an unsent draft, and at least 10 minutes have passed since the attempt.
+Gmail removes a draft when it sends it.
+
+**Still unknown** in every other case, including:
+- no pre-send record, or one without a thread, or no recorded start time;
+- a matching message while the recorded draft still exists (contradictory evidence);
+- two or more matches;
+- conflicting labels;
+- a match that isn't visible yet;
+- a draft that vanished with no match (that proves nothing);
+- a draft edited since the attempt;
+- too soon to tell.
+
+A matching subject or recipient alone is never enough. Each attempt appends a `reconcile_evidence`
+audit event: the thread id, the candidate message ids, the names of the checks each one failed, and
+the decision. It never holds content.
 
 ## Gmail replies, reply-all and forwards (Phase 9.2)
 
@@ -1026,8 +1096,8 @@ sent). Email content is shown as inert text.
 1. **Approve exactly this** (the page sends the payload hash it shows). Nothing is sent yet.
 2. **Run it now**: the executor re-checks the original in your mailbox, the draft's recipients,
    subject, body, thread and reply headers against the approval, rewrites the draft with the approved
-   content and Message-ID, and calls Gmail's `drafts.send` once. Any difference stops it before
-   sending.
+   content, reads it back and verifies it again, records the Message-ID Gmail assigned, and calls
+   Gmail's `drafts.send` once. Any difference stops it before sending.
 
 Chat never approves or runs anything: "yes", "approved", "looks good" or "send it" only get you the
 link again. Ask "did it send?" in chat, or `GET /api/gmail/work/sends/{approval_id}`, for the recorded
@@ -1037,12 +1107,28 @@ state:
 - `expired` (15 minutes): not sent; prepare it again.
 - `executed`: with sending off, *simulated* (nothing sent); with sending on, Gmail accepted it.
 - `failed`: not sent; the reason is shown (e.g. the draft or the original changed).
-- `outcome_unknown`: Gmail may have sent it. It is **never retried**. Check your Sent folder, or
-  `POST /api/approvals/{id}/reconcile` (looks for the approval's Message-ID in Sent), then record what
-  happened with *It happened* / *It did not happen* on the page.
+- `outcome_unknown`: Gmail may have sent it. It is **never retried**. Check your Sent folder, or run
+  `POST /api/approvals/{id}/reconcile`, which applies the strict checks in "How an uncertain send is
+  reconciled". It doesn't search by Message-ID. Then record what happened with *It happened* / *It
+  did not happen* on the page.
 
-To check yourself whether something was sent, search Gmail for `rfc822msgid:alis.send.<approval id>`
-(the approval's Message-ID is on its review page) or look in Sent.
+To check yourself whether something was sent, look in Sent: open the conversation whose
+`thread_id` is in the approval's `send_prepared` audit event (`GET /api/approvals/audit?approval_id=<id>`)
+and compare the recipients, subject and body. Message-ID searches don't work, because Gmail replaces
+ALIS's id on the draft and replaces the draft's id again when it sends.
+
+### Known limitations of sending
+
+- A real timeout followed by reconciliation has not been exercised on a real Gmail account. It is
+  covered only by tests against the fake Gmail, because causing one on purpose isn't safe.
+- Bcc in your sent copy is untested with a non-empty Bcc. If Gmail doesn't show the Bcc there, such
+  a send can never be confirmed automatically: it stays `outcome_unknown`.
+- Long or complex forwards aren't fully validated against real Gmail. This includes re-encoded text
+  and content that isn't plain text. One that Gmail alters can't be confirmed and stays
+  `outcome_unknown`.
+- Gmail doesn't offer exactly-once delivery, and ALIS doesn't claim it.
+- Ambiguous evidence always stays `outcome_unknown`, and ALIS never retries a send. Check Sent
+  yourself and record what happened.
 
 ### Not supported
 
@@ -1050,19 +1136,31 @@ Attachments (a forward of an email with attachments is refused, never sent witho
 (messages are plain text), forwarding emails longer than 20,000 characters (refused, not cut),
 bulk or automatic replies and forwards, auto-responders, personal accounts, and Calendar changes.
 
-### Future controlled live-send test (not yet performed)
+### Controlled live-send tests (by hand)
 
-Real sending has only been tested against a fake Gmail. Before relying on it, run this once, by hand:
+What has been run against a real Gmail account:
+- The first new-email attempt was refused safely, because Gmail replaced the draft's Message-ID.
+  Nothing was sent.
+- After the fix, **all four actions were sent through real Gmail**, each to an address you control:
+  a new email, a reply, a reply-all (with a Cc) and a forward.
+- Each resulting message then passed the production reconciliation checks, run read-only.
+- The sends showed that Gmail replaces both ids at send, and can move a forward to a new thread
+  when ALIS rewrites its draft. ALIS records the thread after that rewrite.
+- Running an executed approval again was refused (409) for the reply-all and the forward.
+- The **timeout and recovery path** (an `outcome_unknown` followed by reconciliation) has been
+  tested only against the fake Gmail.
+
+To repeat the test, by hand:
 
 1. Set `ALIS_GMAIL_SEND_ENABLED=true` in `.env` and restart ALIS.
 2. `GET /api/gmail/work/write-status`: confirm the account address and `sending_enabled: true`.
 3. Prepare a message addressed **only to your own address** (a new email, then a reply to it).
 4. Open the review page; check every field and the complete body.
 5. Approve, then run it.
-6. Check Gmail's Sent folder (`rfc822msgid:alis.send.<approval id>`) and the audit
-   (`GET /api/approvals/audit?approval_id=<id>`).
-7. Try to run it again (must be refused), and try `POST /api/approvals/{id}/reconcile` (must report it
-   happened). Then set `ALIS_GMAIL_SEND_ENABLED=false` again and restart.
+6. Check the audit (`GET /api/approvals/audit?approval_id=<id>`): a `send_prepared` event (ids and
+   thread only) should come before `execution_succeeded`. Then check that Sent holds exactly one
+   message in that thread, with the approved content.
+7. Try to run it again (must be refused). Then set `ALIS_GMAIL_SEND_ENABLED=false` again and restart.
 
 ## Model benchmark
 
@@ -1088,7 +1186,7 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
   Give a duration instead.
 - **Calendar actions are simulated only**, and so are email sends unless `ALIS_GMAIL_SEND_ENABLED=true`:
   approving records the request and returns a simulated result; nothing reaches Google. Real sending
-  has not yet been tested against a real mailbox (see the controlled live-send test above).
+  has been tested by hand against a real mailbox (see "Controlled live-send tests" above).
 - **Approval is local-only, with no login.** Browsers are kept out by the request guard (see
   [Local API protection](#local-api-protection)), but any local process running as you can call
   the API, and can read the approval key.

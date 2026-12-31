@@ -18,6 +18,13 @@ from email.utils import getaddresses
 _MSGID = re.compile(r"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,200}@[A-Za-z0-9.\[\]:-]{1,255}>$")  # same as app/security/payloads.py
 
 
+def _single_message_id(msg) -> str | None:
+    """The Message-ID only if there is exactly one header holding exactly one well-formed id, read
+    from the raw header (the parser would silently pick the first of several); otherwise None."""
+    raw = [re.sub(r"\s+", " ", v).strip() for k, v in msg.raw_items() if k.lower() == "message-id"]
+    return raw[0] if len(raw) == 1 and _MSGID.match(raw[0]) else None
+
+
 def message_id_for(kind: str, ident: str, sender: str) -> str:
     """A deterministic RFC 5322 msg-id, e.g. <alis.send.<approval id>@corp.example>."""
     domain = sender.rsplit("@", 1)[-1].lower()
@@ -101,7 +108,7 @@ def parse_raw(raw: str) -> ParsedDraft:
         sender=(_addrs(msg.get_all("From")) or [""])[0], to=_addrs(msg.get_all("To")), cc=_addrs(msg.get_all("Cc")),
         bcc=_addrs(msg.get_all("Bcc")), subject=str(msg.get("Subject") or "").strip(),  # folding can leave a leading space; payloads strip too
         body=body,
-        message_id=(str(msg.get("Message-ID")).strip() if msg.get("Message-ID") else None),
+        message_id=_single_message_id(msg),
         has_html=has_html, attachments=attachments,
         in_reply_to=(str(msg.get("In-Reply-To")).strip() if msg.get("In-Reply-To") else None),
         references=msg_ids(str(msg.get("References") or "")),

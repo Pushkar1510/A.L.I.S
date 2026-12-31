@@ -251,7 +251,8 @@ def test_send_needs_approval_and_binds_everything(sender, google):
         assert v in page
     out = approve_run(sender, a).json()
     assert out["status"] == "executed" and out["result"]["simulated"] is False
-    assert len(google.sent) == 1 and google.sent[0]["message_id"] == m["message_id"]
+    assert len(google.sent) == 1 and google.sent[0]["message_id"].endswith("@mail.gmail.com>")
+    assert google.sent[0]["message_id"] != m["message_id"]  # Gmail replaced ALIS's id on the draft
     assert d["draft_id"] not in google.drafts[WORK]  # Gmail removes a sent draft
     assert execute(sender, a).status_code == 409 and len(google.sent) == 1
 
@@ -375,13 +376,30 @@ def test_accepted_then_lost_is_unknown_then_reconciled(sender, google, fault):
     assert len(google.sent) == 1
 
 
-def test_reconcile_unknown_when_gmail_rewrote_the_message_id(sender, google):
+def test_reconcile_by_draft_message_when_sent_id_differs_again(sender, google):
+    # Gmail replaces the Message-ID and the message id again at send, so no recorded id finds the
+    # sent copy; it is confirmed by its thread and its full content instead.
     d = draft(sender)
     a = propose_send(sender, d["draft_id"])
-    google.send_faults, google.rewrite_message_id = ["timeout_after"], True
+    google.send_faults = ["timeout_after"]  # Gmail replaces both ids at send (the fake's default)
     assert approve_run(sender, a).json()["status"] == "outcome_unknown"
     out = sender.post(f"/api/approvals/{a['id']}/reconcile", json={"confirm": True}).json()
-    assert out["status"] == "outcome_unknown"  # no reliable evidence either way: stays unresolved
+    assert out["status"] == "executed" and out["result"]["resolved"] == "happened"
+    assert execute(sender, a).status_code == 409 and len(sends(google)) == 1
+
+
+def test_reconcile_stays_unknown_without_evidence(sender, google, clock):
+    # Accepted then lost, and the sent copy isn't visible (not yet indexed, or deleted): the draft is
+    # gone but that alone proves nothing, and no Sent result doesn't mean it wasn't sent.
+    d = draft(sender)
+    a = propose_send(sender, d["draft_id"])
+    google.send_faults = ["timeout_after"]
+    assert approve_run(sender, a).json()["status"] == "outcome_unknown"
+    google.mailboxes[WORK] = [m for m in google.mailboxes[WORK] if "SENT" not in (m.get("labelIds") or [])]
+    for minutes in (0, 60):
+        clock.now = NOW + timedelta(minutes=minutes)
+        out = sender.post(f"/api/approvals/{a['id']}/reconcile", json={"confirm": True}).json()
+        assert out["status"] == "outcome_unknown"
     assert execute(sender, a).status_code == 409 and len(sends(google)) == 1
 
 

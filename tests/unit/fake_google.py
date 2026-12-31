@@ -36,6 +36,7 @@ class FakeGoogle:
         self.refresh_tokens: dict[str, str] = {}  # token -> email
         self.revoked: list[str] = []
         self.requests: list[tuple[str, str]] = []
+        self.queries: list[str] = []
         self.fail_calendar: dict[str, httpx.Response] = {}  # email -> response to return
         self.freebusy_errors: dict[str, list] = {}
         self.granted_scope: str | None = None  # set to force the scope string Google reports
@@ -53,7 +54,10 @@ class FakeGoogle:
         # Consumed one per drafts.send call: "timeout_after" (sent, then the answer is lost),
         # "500_after" (sent, then 500), "timeout_before" (connection never made), "400", "403", "404".
         self.send_faults: list[str] = []
-        self.rewrite_message_id = False  # simulate Gmail replacing the client's Message-ID on send
+        # Like real Gmail (seen on a live mailbox): a draft's client-supplied Message-ID is replaced
+        # with a Gmail-generated one on every create and update. Off only for tests that need otherwise.
+        self.assign_message_ids = True
+        self.assigned_message_id = None  # optional override: callable(n) -> header value (e.g. malformed)
 
     # ---------- setup helpers
 
@@ -100,6 +104,8 @@ class FakeGoogle:
 
     def handle(self, req: httpx.Request) -> httpx.Response:
         self.requests.append((req.method, req.url.host + req.url.path))
+        if "q" in req.url.params:
+            self.queries.append(req.url.params["q"])  # what searches looked for (e.g. reconciliation)
         if self.network_down:
             raise httpx.ConnectError("network down", request=req)
         host, path = req.url.host, req.url.path
@@ -205,6 +211,33 @@ class FakeGoogle:
         self.n += 1
         return f"msg{self.n:06d}"
 
+    def _assign(self, raw: str, version: str) -> str:
+        """Replace (or add) the Message-ID header the way Gmail does, stably per stored draft
+        version; every other header and the body are kept byte for byte."""
+        if not self.assign_message_ids:
+            return raw
+        value = self.assigned_message_id(self.n) if self.assigned_message_id else f"<CAgm{version}x{self.n}@mail.gmail.com>"
+        return self._assign_raw(raw, value)
+
+    @staticmethod
+    def _assign_raw(raw: str, value: str | None) -> str:
+        """`raw` with its Message-ID header(s) replaced by `value` (or removed, if None)."""
+        data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        head, sep, body = data.partition(b"\r\n\r\n")
+        if not sep:
+            head, sep, body = data.partition(b"\n\n")
+        nl = b"\r\n" if b"\r\n" in head else b"\n"
+        lines, out, skip = head.split(nl), [], False
+        for line in lines:
+            if line[:1] in (b" ", b"\t") and skip:
+                continue
+            skip = line.lower().startswith(b"message-id:")
+            if not skip:
+                out.append(line)
+        if value is not None:
+            out.append(b"Message-ID: " + value.encode())
+        return base64.urlsafe_b64encode(nl.join(out) + sep + body).decode().rstrip("=")
+
     def _draft_thread(self, email: str, thread_id: str | None, raw: str) -> str | None:
         """Gmail keeps a draft in `thread_id` only if that thread exists and the draft's
         In-Reply-To/References name one of its messages; otherwise it starts a new thread."""
@@ -223,10 +256,10 @@ class FakeGoogle:
         box = self.drafts.setdefault(email, {})
         if req.method == "POST" and path == "/users/me/drafts":
             m = json.loads(req.content)["message"]
-            raw = m["raw"]
             self.n += 1
             did = f"r{self.n:06d}"
             mid = self._new_message_id()
+            raw = self._assign(m["raw"], mid)
             tid = self._draft_thread(email, m.get("threadId"), raw) or f"t{mid}"
             box[did] = {"id": did, "message": {"id": mid, "threadId": tid, "labelIds": ["DRAFT"], "raw": raw}}
             return httpx.Response(200, json={"id": did, "message": {k: v for k, v in box[did]["message"].items() if k != "raw"}})
@@ -243,17 +276,26 @@ class FakeGoogle:
             d = box.pop(did, None)
             if d is None or fault == "404":
                 return _not_found()
-            parsed = _parse_raw(d["message"]["raw"])
-            mid_header = parsed["headers"].get("Message-ID", "")
-            if self.rewrite_message_id:
-                mid_header = f"<CAgmail{self.n}@mail.gmail.com>"
+            # Like Gmail (seen on a real mailbox): sending removes the draft, and the sent message gets
+            # a NEW Gmail message id and a NEW Message-ID; it stays in the draft's thread, labelled
+            # SENT (and INBOX when you're one of its recipients). Content and other headers are kept.
+            new_id = self._new_message_id()
+            mid_header = f"<CAgs{new_id}x{self.n}@mail.gmail.com>"
+            raw = self._assign_raw(d["message"]["raw"], mid_header)
+            parsed = _parse_raw(raw)
             h = parsed["headers"]
-            sent = gmail_message(d["message"]["id"], d["message"]["threadId"], h.get("From", email), h.get("To", ""),
-                                 h.get("Subject", ""), parsed["body"], self.clock(), labels=("SENT",), cc=h.get("Cc"),
-                                 extra_headers={"Message-ID": mid_header})  # fmt: skip
+            mine = email.lower() in " ".join(h.get(k, "") for k in ("To", "Cc", "Bcc")).lower()
+            extra = {k: h[k] for k in ("Bcc", "In-Reply-To", "References") if h.get(k)}
+            sent = gmail_message(new_id, d["message"]["threadId"], h.get("From", email), h.get("To", ""),
+                                 h.get("Subject", ""), parsed["body"], self.clock(),
+                                 labels=("SENT", "INBOX", "UNREAD") if mine else ("SENT",), cc=h.get("Cc"),
+                                 extra_headers={**extra, "Message-ID": mid_header})  # fmt: skip
+            sent["raw"] = raw  # what format=raw returns for it
             self.mailboxes.setdefault(email, []).append(sent)
-            self.sent.append({"email": email, "draft_id": did, "message_id": mid_header, "to": h.get("To", ""),
-                              "bcc": h.get("Bcc", ""), "subject": h.get("Subject", ""), "body": parsed["body"]})  # fmt: skip
+            self.sent.append({"email": email, "draft_id": did, "message_id": mid_header, "gmail_id": new_id,
+                              "draft_message_id": d["message"]["id"], "thread_id": sent["threadId"],
+                              "to": h.get("To", ""), "bcc": h.get("Bcc", ""), "subject": h.get("Subject", ""),
+                              "body": parsed["body"]})  # fmt: skip
             if fault == "timeout_after":
                 raise httpx.ReadTimeout("read timeout", request=req)
             if fault == "500_after":
@@ -269,7 +311,8 @@ class FakeGoogle:
             return httpx.Response(200, json={"id": did, "message": msg})
         if req.method == "PUT":
             m = json.loads(req.content)["message"]
-            raw, new_id = m["raw"], self._new_message_id()
+            new_id = self._new_message_id()
+            raw = self._assign(m["raw"], new_id)
             # Like Gmail: without the threadId (and matching headers) the draft leaves its thread.
             tid = self._draft_thread(email, m.get("threadId"), raw) or f"t{new_id}"
             d["message"] = {**d["message"], "id": new_id, "threadId": tid, "raw": raw}  # Gmail gives an updated draft a new message id
@@ -318,7 +361,7 @@ class FakeGoogle:
             return httpx.Response(200, json=_shape(m, fmt, headers))
         if path.startswith("/users/me/threads/"):
             tid = path.rsplit("/", 1)[1]
-            msgs = sorted((m for m in box if m["threadId"] == tid), key=lambda m: int(m["internalDate"]))
+            msgs = sorted((m for m in box if m["threadId"] == tid), key=_date_key)
             if not msgs:
                 return httpx.Response(404, json={"error": {"code": 404, "message": "Requested entity was not found.", "errors": [{"reason": "notFound"}]}})
             return httpx.Response(200, json={"id": tid, "messages": [_shape(m, fmt, headers) for m in msgs]})
@@ -391,8 +434,12 @@ def _matches(m: dict, q: str, now: datetime) -> bool:
 
 
 def _shape(m: dict, fmt: str, headers: list[str]) -> dict:
-    out = {k: v for k, v in m.items() if k != "payload"}
+    out = {k: v for k, v in m.items() if k not in ("payload", "raw")}
     if fmt == "minimal":
+        return out
+    if fmt == "raw":  # Gmail returns the whole RFC 822 message, base64url
+        out.pop("raw", None)
+        out["raw"] = m.get("raw") or _raw_of(m)
         return out
     if fmt == "metadata":
         wanted = {h.lower() for h in headers}
@@ -401,6 +448,27 @@ def _shape(m: dict, fmt: str, headers: list[str]) -> dict:
         return out
     out["payload"] = m["payload"]
     return out
+
+
+def _date_key(m: dict) -> int:
+    """Thread order; a test may give a message a missing or malformed internalDate on purpose."""
+    v = m.get("internalDate")
+    return int(v) if isinstance(v, str) and v.isdigit() else 0
+
+
+def _raw_of(m: dict) -> str:
+    """format=raw for a message made by gmail_message(): its headers and first text/plain part."""
+    lines = [f"{h['name']}: {h['value']}" for h in m["payload"].get("headers", [])]
+    body, stack = "", [m["payload"]]
+    while stack:
+        part = stack.pop(0)
+        if part.get("mimeType") == "text/plain" and not part.get("filename") and part.get("body", {}).get("data"):
+            data = part["body"]["data"]
+            body = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode()
+            break
+        stack.extend(part.get("parts") or [])
+    lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: 8bit"]
+    return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + body).encode()).decode().rstrip("=")
 
 
 def _b64(s: str) -> str:

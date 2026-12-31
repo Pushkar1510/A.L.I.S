@@ -222,7 +222,7 @@ def _details(a: ApprovalOut) -> str:
         pairs += [("From", m.get("from")), (dest, m.get("to")), ("Cc", m.get("cc")),
                   ("Bcc (hidden from the other recipients)", m.get("bcc")), ("Subject", m.get("subject")),
                   ("Attachments", [x["filename"] for x in m.get("attachments", [])] or "None: no attachments are included"),
-                  ("Gmail draft", m.get("draft_id")), ("Message-ID", m.get("message_id"))]  # fmt: skip
+                  ("Gmail draft", m.get("draft_id")), ("ALIS Message-ID (Gmail assigns its own when sending)", m.get("message_id"))]  # fmt: skip
         rows = _rows(pairs)
         if body is None:
             shown = "<p><i>The body is no longer stored (only its SHA-256).</i></p>"

@@ -27,7 +27,7 @@ _ALLOWED: list[tuple[str, re.Pattern[str]]] = [
     ("GET", re.compile(r"^/users/me/threads$")),
     ("GET", re.compile(rf"^/users/me/threads/{_ID}$")),
 ]
-_FORMATS = {"metadata", "full", "minimal"}
+_FORMATS = {"metadata", "full", "minimal", "raw"}  # raw: exact content for send reconciliation (read-only)
 METADATA_HEADERS = ["From", "To", "Cc", "Subject", "Date", "Reply-To", "List-Unsubscribe", "Precedence", "Auto-Submitted",
                     "Message-ID", "In-Reply-To", "References", "List-Id", "List-Post"]
 

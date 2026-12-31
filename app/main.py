@@ -125,7 +125,8 @@ def create_app(
             # One executor (one send path) for new emails, replies, reply-all and forwards (Phase 9.2).
             sender = GmailSendExecutor(google, gmail_write, asyncio.get_running_loop(),
                                        timeout=6 * settings.google_http_timeout_seconds + 30,
-                                       clock=lambda: app_clock().astimezone(UTC), drafts=app.state.drafts)  # fmt: skip
+                                       clock=lambda: app_clock().astimezone(UTC), drafts=app.state.drafts,
+                                       approvals=services.approvals)  # fmt: skip
             for action in (ActionType.EMAIL_SEND, ActionType.EMAIL_REPLY, ActionType.EMAIL_REPLY_ALL, ActionType.EMAIL_FORWARD):
                 services.approvals.install_executor(action, sender)
         sweeper = asyncio.create_task(_sweep_forever(services.approvals, settings.approval_sweep_seconds))

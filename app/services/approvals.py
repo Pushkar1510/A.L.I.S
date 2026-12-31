@@ -581,6 +581,29 @@ class ApprovalController:
                 out.append(self.out(r))
             return out
 
+    def record_send_prepared(self, row: ApprovalRequest, **ids: Any) -> None:
+        """Durably record, before the single send request, the identifiers Gmail assigned to the
+        exact approved draft version (its Message-ID and the draft's Gmail message id). Committed in
+        its own transaction; if it can't be written, the caller must not send. Ids only, no content."""
+        self.audit("send_prepared", row.action_type, approval_id=row.id, account_id=row.account_id,
+                   conversation_id=row.conversation_id, **ids)
+
+    def record_reconcile_evidence(self, row: ApprovalRequest, **evidence: Any) -> None:
+        """What a reconciliation looked at and decided: thread and candidate ids, the names of the
+        checks each failed, and the decision. Ids and check names only, never content. Best effort:
+        the decision itself is recorded by reconcile()."""
+        self._audit_best_effort("reconcile_evidence", row.action_type, approval_id=row.id, account_id=row.account_id,
+                                conversation_id=row.conversation_id, **evidence)  # fmt: skip
+
+    def send_evidence(self, approval_id: str) -> dict[str, Any] | None:
+        """The identifiers recorded by record_send_prepared for this approval, or None (then the send
+        request was never made by this version of ALIS: it records them before sending)."""
+        with self.db.session() as s:
+            ev = s.scalars(select(AuditEvent).where(
+                AuditEvent.owner_id == self.owner, AuditEvent.approval_id == approval_id,
+                AuditEvent.event == "send_prepared").order_by(AuditEvent.id.desc())).first()  # fmt: skip
+            return dict(ev.details) if ev is not None and isinstance(ev.details, dict) else None
+
     def draft_origin(self, account_id: str, draft_id: str) -> dict[str, Any] | None:
         """What ALIS recorded when it created this Gmail draft (kind, original id and identity hash),
         from the append-only audit log; None if ALIS didn't create it (or the record is missing)."""
