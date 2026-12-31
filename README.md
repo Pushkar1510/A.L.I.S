@@ -2,7 +2,9 @@
 
 ALIS is a local AI office assistant. It runs a FastAPI backend with a local model through Ollama
 (`qwen3.5:4b`) and stores tasks, reminders and conversations in SQLite. It can read (never change)
-the Google Calendar of a connected work account. The model classifies
+the Google Calendar of a connected work account, and read its Gmail. On request it builds a
+read-only [daily briefing](#daily-briefing-phase-10) that combines calendar, email, tasks and
+reminders. The model classifies
 requests and words replies. Python decides everything else: dates, validation, which database
 operation runs, and whether it runs at all.
 
@@ -74,6 +76,10 @@ ReminderScheduler (app/scheduler/)  asyncio task in the same process
   allows only `GET` on profile, messages and threads. MIME parsing and HTML sanitising are in
   `gmail_parse.py`, and categories, deadlines and action items in `app/services/email_analysis.py`
   (rules with quoted evidence). Requests to change mail are refused in code.
+- **The daily briefing is read-only and computed in Python** (Phase 10, `app/services/briefing.py`).
+  It reads through the same Calendar, Gmail, task and reminder services. The ranking, conflicts and
+  priorities are deterministic. The model may only write an optional, validated summary of facts
+  the briefing already holds (`app/services/briefing_summary.py`).
 - **Untrusted text can't change data.** Summarising an email never runs operations. Any message
   longer than `ALIS_MAX_DIRECT_ACTION_CHARS` needs an explicit "yes" before it can change data.
 
@@ -131,6 +137,7 @@ reused.
 | `ALIS_CHAT_HISTORY_MESSAGES` | `10` |
 | `ALIS_MAX_DIRECT_ACTION_CHARS` | `400` |
 | `ALIS_OLLAMA_HOST` / `ALIS_OLLAMA_MODEL` | `http://localhost:11434` / `qwen3.5:4b` |
+| Daily briefing | see [Daily briefing settings](#daily-briefing-settings) |
 | Scheduler and notifications | see [Scheduler settings](#scheduler-settings) |
 
 The database file, its WAL and SHM files, and `data/` are git-ignored.
@@ -393,7 +400,9 @@ never show real notifications. `uv run pytest -m desktop -s` shows two real ones
 
 ALIS connects to your **work** Google Workspace account and reads its primary calendar. It
 only reads. Connecting a personal account is designed in (labels, per-account tokens,
-explicit selection) but switched off for now (`ALIS_GOOGLE_ALLOWED_LABELS=["work"]`).
+explicit selection) but off by default (`ALIS_GOOGLE_ALLOWED_LABELS=["work"]`). If you allow
+it (`["work", "personal"]`), the daily briefing combines the calendars of every connected
+account.
 
 ### What you do in Google Cloud Console (once)
 
@@ -527,6 +536,7 @@ There are **no** POST, PUT, PATCH or DELETE calendar routes.
 | You say | ALIS does |
 |---|---|
 | "What meetings do I have today?" | lists today's events from the work calendar, in order, with times, location, attendees and link |
+| "Do I have any meetings today?" / "Do I have meeting conflicts?" | answered from the [daily briefing](#daily-briefing-phase-10) (every connected calendar, with clashes) |
 | "When am I free tomorrow?" | free periods from Google's free/busy data, within working hours |
 | "Do I have any meetings with the engineering team this week?" | searches "engineering team" from today to Sunday |
 | "What is my next meeting?" | the next timed event, and the current one if a meeting is in progress |
@@ -619,7 +629,7 @@ Google asks only for **"View your email messages and settings"**. Approve it. Th
 | `/api/gmail/{account}/messages/{id}` | One email: recipients, sanitised text body, attachment metadata, analysis |
 | `/api/gmail/{account}/threads/{id}` | The conversation oldest-first, which messages are yours, latest message, waiting status |
 | `/api/gmail/{account}/search?from=&to=&subject=&keywords=&after=&before=&unread=&has_attachment=&q=` | Validated search (`q` = Gmail syntax, ≤200 chars) |
-| `/api/gmail/{account}/briefing?per_section=&scan=` | Morning briefing: Important unread, Needs your reply, Action required, Waiting for others, FYI |
+| `/api/gmail/{account}/briefing?per_section=&scan=` | Inbox briefing (email only): Important unread, Needs your reply, Action required, Waiting for others, FYI. For calendar + email + tasks + reminders, see the [daily briefing](#daily-briefing-phase-10) |
 | `/api/gmail/{account}/action-items?q=&limit=` | Requests addressed to you, with the sentence they came from. Suggestions only |
 
 **Categories** are decided by rules, and each one comes with `reasons` quoting the email:
@@ -629,7 +639,13 @@ Google asks only for **"View your email messages and settings"**. Approve it. Th
   `no-reply` senders and bulk mail are never urgent.
 - **ACTION REQUIRED**: an explicit request ("please share…", "could you…").
 - **NEEDS REPLY**: a direct question to you.
-- **WAITING FOR RESPONSE**: you wrote last in a conversation in the last `ALIS_GMAIL_WAITING_DAYS` days.
+- **WAITING FOR RESPONSE**: your latest message in a conversation asks something (quoted text
+  ignored) and nobody else has replied since. Automatic messages such as out-of-office replies,
+  bounces and list mail don't count as replies. Sent mail from the last
+  `ALIS_GMAIL_WAITING_LOOKBACK_DAYS` (30) days is searched, newest first, up to
+  `ALIS_GMAIL_WAITING_SCAN` (50) sent messages. A conversation is **overdue** once you wrote at least
+  `ALIS_GMAIL_WAITING_DAYS` (7) days ago. When the scan limit cuts the search short, the daily
+  briefing reports email as `partial`.
 - **FYI**: everything else, including mail where you're only CC'd.
 
 **Deadlines** come only from explicit phrases ("by Friday", "due 15 January", "EOD"), resolved against
@@ -643,7 +659,8 @@ the date the email was received. Otherwise the result says *"No deadline was ide
 - "Summarise the latest project discussion."
 - "What tasks are mentioned in my emails?"
 - "Find the email where the client mentioned the delivery deadline."
-- "Give me my inbox briefing." / "Who am I waiting on for a reply?"
+- "Give me my inbox briefing." (email only) / "Who am I waiting on for a reply?"
+- "Which emails need my attention?" is answered from the [daily briefing](#daily-briefing-phase-10).
 
 Searching and categorising are done in code. The model doesn't call Gmail or choose what to fetch.
 It's used for one thing only: an optional summary of a conversation that has already been retrieved.
@@ -672,6 +689,205 @@ text, with scripts, styles and images (so no remote images or tracking pixels) r
 | `accessNotConfigured` / "Gmail API has not been used in project" | The Gmail API isn't enabled | Enable it (step 1 above) and wait a minute |
 | 409 `permission_missing` | Gmail not granted, or disabled in ALIS | Use the `connect_hint` from `/api/gmail/work/status` |
 | `insufficientPermissions` | The token predates the Gmail grant | Reconnect with `permissions=gmail` |
+
+## Daily briefing (Phase 10)
+
+An on-request, read-only overview of your day. It's never scheduled or pushed, and no notification
+is sent. It combines four sources, each read through its existing service:
+
+| Source | What's included |
+|---|---|
+| Calendar | Every connected account's primary calendar: today's meetings, all-day events, the next `ALIS_CALENDAR_UPCOMING_DAYS` (7) days, and meeting clashes. The same meeting in two calendars (same iCalUID and times) is shown once. |
+| Email | The **work** mailbox only, through the inbox briefing: urgent, needs reply, action required, waiting for others and FYI. One entry per conversation. |
+| Tasks | Overdue tasks, tasks due today, and high or urgent tasks with no date |
+| Reminders | Missed or failed reminders from the last `ALIS_BRIEFING_MISSED_REMINDER_DAYS` (7) days, later today, and the next 7 days |
+
+### Asking for it in chat
+
+- **Full briefing:** "Give me my daily briefing", "Give me my morning briefing", "Brief me", "briefing".
+- **Focused requests:**
+
+| You say | ALIS shows |
+|---|---|
+| "What's important today?" / "What are my top priorities today?" | top three priorities and what needs attention now |
+| "Do I have any meetings today?" | today's meetings, all-day events and a clash count |
+| "Do I have meeting conflicts?" / "Am I double-booked?" | each clash: both meetings, overlap length, tentative or not |
+| "Which emails need my attention?" | urgent, needs reply, action required, and overdue waiting (never FYI) |
+| "What is overdue today?" | overdue tasks and missed reminders |
+
+- **Requests that keep their own handlers:** anything that asks to do something (add, create,
+  send, reply, update, set, finish, cancel…), mentions a task by name, or is about another day.
+  For example, "What meetings do I have tomorrow?" goes to Calendar, "Show my unread emails" and
+  "Give me my inbox briefing" go to Gmail, and "Create a task for tomorrow" creates a task.
+- **Unclear requests get a question:** "Brief me on the Phoenix project" or "Give me tomorrow's
+  briefing" are clarified, and nothing is guessed.
+- **A follow-up reuses the conversation's briefing** while it is under 10 minutes old and from
+  the same day. The reply then starts "From your briefing for <day>, built at <time> (<n> min
+  ago):". Otherwise, or for a full-briefing request, the briefing is rebuilt. The cache holds
+  the latest briefing of up to 50 conversations, in memory only.
+- **Not stored:** briefing replies quote email subjects, so they aren't saved in the conversation
+  history (a placeholder is stored, as for Gmail replies). They never create proposals,
+  operations, drafts or approvals.
+- **Pending email questions survive.** If ALIS is waiting for an email reply's text, or another
+  email answer such as a forward address, a briefing *request* is answered as a briefing. The
+  email question stays open, and the reply says so. A request starts with a word like give,
+  show, tell, brief, what, which or do, or ends with "?". Statements such as "Thanks, my top
+  priorities are the budget" are still taken as the reply's text.
+
+### Daily briefing vs. inbox briefing
+
+The **inbox briefing** ("Give me my inbox briefing", `/api/gmail/{account}/briefing`) is Gmail
+only, per account, with a section per category. The **daily briefing** (`/api/briefing`, or the
+chat requests above) uses the inbox briefing as its email source and adds calendar, tasks,
+reminders, cross-source ranking, conflicts and source statuses.
+
+### API: `GET /api/briefing`
+
+Local-only (like the Gmail and account routes), and `GET` only.
+
+| Parameter | Meaning |
+|---|---|
+| `date` | Optional `YYYY-MM-DD`. Defaults to today. A later day, at most `ALIS_CALENDAR_UPCOMING_DAYS` ahead, is judged from 00:00 on that day. Past days are refused, because tasks and reminders change and the past can't be rebuilt. |
+| `summary` | `false` (default): no model call, `summary` is `null`. `true`: adds a summary (see below). |
+
+The response is the `DailyBriefing` model:
+- `date`, `timezone`, `generated_at` and `as_of` (when it was judged: now, or 00:00 of a later day).
+- `calendar`, `email`, `tasks` and `reminders`: each a section with `status`, `reason`, `items`,
+  and per-account `accounts`.
+- `conflicts`, `priorities` (top three), `attention` (everything in tier 1).
+- `sources`: per source, its status, reason, item count and ranked count.
+- `complete`: true only when every source is `ok`.
+- `summary`, `summary_source` (`model`, `template` or `none`) and `note`.
+
+Every item has the same fields: `id`, `source`, `kind`, `ref_id`, `title`, `when`, `due_date`,
+`priority`, `labels`, `tier`, plus `calendar` or `email` details (others are `null`). Times are ISO
+8601 in the briefing timezone.
+
+Errors:
+- **422** `{"status": "error", "detail": ...}` for a malformed, past or too-distant `date`, or a
+  non-boolean `summary`.
+- **503** "The briefing couldn't be built right now." only if building fails as a whole.
+- **403** from another computer; **405** for any method other than GET.
+
+A failing *source* never fails the request: it is reported in its section.
+
+### Source status: missing is never empty
+
+| Status | Meaning |
+|---|---|
+| `ok` | read in full |
+| `partial` | read, but cut short (`truncated`): event limit, unread scan, per-category cap, waiting-scan limit, or 500 tasks/reminders; for calendar, `some_accounts_incomplete` when one account failed or was truncated |
+| `unavailable` | couldn't be read. Reason codes: `permission_missing`, `reconnect_needed`, `timeout`, `unavailable`, `not_configured`, `all_accounts_unavailable`, `error` |
+| `not_connected` | no calendar account, or no work Gmail account |
+| `disabled` | the service isn't set up |
+
+Reasons are fixed codes: Google's error text, addresses and exception messages never appear.
+Chat replies and summaries say "couldn't be read", "isn't connected" or "results are
+incomplete" instead of reporting an empty result.
+
+### Timezone and dates
+
+- `ALIS_TIMEZONE` (default `Asia/Kolkata`) is authoritative for the whole briefing. Meeting
+  times, email received times and task times are converted to it, and "today" means today in
+  that zone.
+- A task with only a due date is overdue or due today by the briefing's calendar, whatever zone it
+  was set in. It is labelled "date only", plus "set in <zone>" when that zone differs.
+- All-day events keep their own dates (`start_date`, inclusive `end_date`) and are never shown
+  as timed.
+- Email deadlines are used only when the analysis resolved an explicit date. An unresolvable
+  phrase is labelled "deadline unclear", and no date is invented.
+
+### Conflict detection
+
+Two events clash only if both are:
+- timed (all-day events never clash);
+- not cancelled and not declined by you;
+- not marked "free" (transparent). A missing transparency field counts as busy.
+
+They must also overlap by **at least one minute**, with the end time exclusive: 10:00–11:00 and
+11:00–12:00 don't clash, but 10:59–12:00 does. Tentative events do clash, and the clash is
+labelled tentative. Each pair is reported once, events crossing midnight work, and different
+timezone offsets are compared as instants.
+
+### Priority ranking (high level)
+
+| Tier | What |
+|---|---|
+| 1. Needs attention now | an overdue urgent task, a missed or failed reminder, a meeting starting within `ALIS_BRIEFING_SOON_MINUTES` (60), a clash still ahead today, an urgent email |
+| 2. Today | other overdue tasks, high or urgent tasks due today, reminders later today, reply or action emails with a deadline today or earlier |
+| 3. Context | other meetings today (including ones under way), normal or low tasks due today, high or urgent undated tasks, other reply or action emails, overdue waiting threads |
+
+Not ranked (listed only): ended, declined or cancelled meetings, upcoming days, all-day events,
+upcoming reminders, FYI email and waiting threads that aren't overdue yet.
+
+Within a tier, items are ordered by time: the meeting start, the task due time (or the end of
+its due day), the reminder time, or the email deadline (otherwise when it arrived). Ties go to
+calendar, then reminder, then task, then email, then the ID. The order never depends on the
+order sources return data. Each item appears once. `priorities` is the first three;
+`attention` is all of tier 1.
+
+### Optional summary (local model)
+
+With `summary=true` (API) or a full briefing in chat, ALIS asks the local model for four short
+highlights: overview, calendar, email and reminders. Python stays authoritative:
+
+- **Written from the briefing itself, never by the model:**
+  - the "Needs attention now" and "Top priorities" lines;
+  - a "Note:" naming every partial, unavailable or unconnected source;
+  - the fixed line for a source that couldn't be read.
+- **The model sees only:** the date and timezone, source statuses, today's meetings and
+  conflicts, email subjects with their categories, task and reminder titles and deadlines, and
+  the ranked items. Never bodies, snippets, any email address, links, IDs or tokens.
+- **Titles are untrusted data:** cut to one line of at most 100 characters, with `<` and `>`
+  neutralised, inside a delimited `<briefing_data>` block. The prompt says to ignore
+  instructions found there.
+- **Output is rejected** if it:
+  - isn't the expected JSON, is empty, or has a field longer than 320 characters;
+  - claims an action ("I've sent…", "ALIS approved…");
+  - contains a link, an email address or markup;
+  - mentions a time that isn't in the briefing;
+  - calls the day clear while a source is missing.
+- **On rejection, a timeout (`ALIS_BRIEFING_SUMMARY_TIMEOUT_SECONDS`) or a model error,** a
+  deterministic template is used (`summary_source: "template"`). If even that fails, `summary`
+  is `null` and `summary_source` is `none`, and the briefing is still returned.
+- **The summary never changes the briefing.** It's set on a copy, and nothing in it is acted on.
+
+### Read-only guarantees
+
+Building a briefing makes only `GET` requests to Google. It creates no drafts, sends nothing,
+changes no calendar event and writes no tasks, reminders or operations. There are no new tables
+or migrations. Email subjects and event titles are untrusted text: they are displayed, never
+followed, and can't change permissions, approvals or policy. Logs record counts, account IDs
+and error type names only.
+
+### Daily briefing settings
+
+| Variable | Default | Range | Purpose |
+|---|---|---|---|
+| `ALIS_BRIEFING_MISSED_REMINDER_DAYS` | `7` | 1–90 | how far back missed or failed reminders are shown |
+| `ALIS_BRIEFING_SOON_MINUTES` | `60` | 1–1440 | a meeting starting within this needs attention now |
+| `ALIS_BRIEFING_SUMMARY_TIMEOUT_SECONDS` | `90` | >0–120 | how long the summary may take before the template is used |
+| `ALIS_GMAIL_WAITING_DAYS` | `7` | 1–60 | a waiting conversation becomes overdue after this many days |
+| `ALIS_GMAIL_WAITING_LOOKBACK_DAYS` | `30` | 1–365 | how far back sent mail is searched for waiting conversations (never less than `ALIS_GMAIL_WAITING_DAYS`) |
+| `ALIS_GMAIL_WAITING_SCAN` | `50` | 1–200 | at most this many sent messages are examined; more makes the result `partial` |
+
+These existing settings also apply: `ALIS_CALENDAR_UPCOMING_DAYS` (7), `ALIS_CALENDAR_MAX_EVENTS`
+(250), `ALIS_GMAIL_BRIEFING_SCAN` (40 unread messages) and `ALIS_GMAIL_BRIEFING_SECTION_LIMIT` (5 per
+category).
+
+### Testing and what has been verified
+
+`uv run pytest` runs the briefing tests offline. They use a fake Google, a fixed clock and fake
+model clients, and cover: selection and timezone rules, conflicts, ranking, failures, the API,
+the summary validators, chat routing, follow-ups and pending email questions. No live Google
+data was used for the briefing.
+
+A live summary check was run once during the Phase 10.8 audit, using the local `qwen3.5:4b` on
+fake Google data with no Google writes. The model's output passed validation 3 times out of 3.
+It took about 70 s on the first (cold) call and about 21 s warm, on a CPU-only laptop. The default
+`ALIS_BRIEFING_SUMMARY_TIMEOUT_SECONDS` is therefore 90 s, enough for a cold start. A full briefing
+with a summary can take that long before the template is used. Lower it, within the 0–120 range,
+if you'd rather get the template sooner.
 
 ## Approvals and permissions
 
@@ -1200,7 +1416,8 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
   section). Categories, deadlines and action items are rule-based, so
   implicit requests, sarcasm or non-English mail may be missed (they fall back to FYI). The
   briefing examines up to `ALIS_GMAIL_BRIEFING_SCAN` unread messages, and "waiting for response"
-  looks back `ALIS_GMAIL_WAITING_DAYS` days.
+  searches `ALIS_GMAIL_WAITING_LOOKBACK_DAYS` days of sent mail (up to `ALIS_GMAIL_WAITING_SCAN`
+  messages) and marks a conversation overdue after `ALIS_GMAIL_WAITING_DAYS`.
 - **Replies and forwards are understood from fixed patterns.** Unusual phrasing may not be recognised
   (ALIS then answers normally or asks; it never acts on a guess). A named sender is found by Gmail's
   sender search, offering at most 5 choices. Mailing lists are recognised only by the standard
@@ -1218,5 +1435,16 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
   kept in memory only.
 - **Availability uses fixed working hours, Mon–Fri** (`ALIS_CALENDAR_WORKDAY_START/END`). Local
   holidays aren't known. Busy times are exactly what Google's free/busy query returns.
+- **Daily briefing limitations:**
+  - It reads Google live on every request, with no caching except the 10-minute chat follow-up
+    cache (in memory, per process).
+  - Past dates aren't supported, and chat briefings are for today only.
+  - Only primary calendars are read.
+  - If one part of the Gmail read fails, for example the waiting search, the whole email
+    section is `unavailable` rather than `partial`.
+  - A human reply that is only "thanks" ends a wait.
+  - Wording outside the recognised phrases isn't treated as a briefing request.
+  - The summary validator catches invented times, but not every invented fact. The priority
+    and source-status lines are always deterministic.
 - **Chat searches use Google's keyword matching** (`q`), which covers titles, descriptions,
   locations and attendees.

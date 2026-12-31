@@ -140,7 +140,15 @@ class Briefing(BaseModel):
     unread_examined: int
     more_unread: bool
     sections: list[BriefingSection]
+    waiting_truncated: bool = False  # the waiting search stopped at gmail_waiting_scan sent messages
     note: str = "Each conversation appears in one section only. Nothing was changed in your mailbox."
+
+
+class WaitingResult(BaseModel):
+    items: list[EmailSummary]  # newest first (then by thread id)
+    lookback_days: int
+    examined: int  # conversations examined
+    truncated: bool = False  # more sent mail in the look-back than gmail_waiting_scan
 
 
 class ActionItemList(BaseModel):
@@ -438,18 +446,42 @@ class GmailService:
         raw = await self.connector.call(acc, lambda tok: self.connector.gmail.get_thread(tok, str(first["threadId"]), "full"))
         return self._thread_view(acc, raw)
 
+    def waiting_lookback_days(self) -> int:
+        return max(self.settings.gmail_waiting_lookback_days, self.settings.gmail_waiting_days)
+
     async def waiting(self, selector: str, limit: int | None = None, exclude: set[str] | None = None) -> list[EmailSummary]:
-        """Conversations where you wrote last (within gmail_waiting_days) and someone else owes a reply."""
+        """Conversations where you wrote last and someone else owes a reply (newest first, at most `limit`)."""
+        return (await self.waiting_scan(selector, exclude))[0].items[: self._limit(limit)]
+
+    async def waiting_scan(self, selector: str, exclude: set[str] | None = None) -> tuple[WaitingResult, AccountOut]:
+        """Every conversation, within the look-back, where your latest meaningful message asks something.
+
+        Sent mail from the last `waiting_lookback_days` is listed newest first, across pages, up to
+        `gmail_waiting_scan` messages; each of their conversations is read as metadata. The search window
+        is not the overdue threshold: gmail_waiting_days only decides when a conversation is overdue.
+        A later reply from someone else ends the wait; automatic messages (out-of-office, bounces,
+        lists) don't count as replies.
+        """
         acc = self.account(selector)
-        limit = self._limit(limit)
-        data = await self._list(acc, f"in:sent newer_than:{self.settings.gmail_waiting_days}d", min(limit * 3, 100))
-        seen, out = set(exclude or ()), []
-        thread_ids = []
-        for x in data.get("messages") or []:
-            t = isinstance(x, dict) and x.get("threadId")
-            if t and t not in seen:
-                seen.add(t)
-                thread_ids.append(str(t))
+        lookback, scan = self.waiting_lookback_days(), self.settings.gmail_waiting_scan
+        q = f"in:sent newer_than:{lookback}d"
+        seen, thread_ids = set(exclude or ()), []
+        listed, page, truncated = 0, None, False
+        for _ in range(20):  # hard stop on pagination
+            data = await self._list(acc, q, min(100, scan - listed), page)
+            refs = [x for x in data.get("messages") or [] if isinstance(x, dict)]
+            listed += len(refs)
+            for x in refs:
+                t = x.get("threadId")
+                if t and t not in seen:
+                    seen.add(t)
+                    thread_ids.append(str(t))
+            page = data.get("nextPageToken")
+            if not page or not refs:
+                break
+            if listed >= scan:
+                truncated = True
+                break
         sem = asyncio.Semaphore(self.settings.gmail_fetch_concurrency)
 
         async def one(tid: str) -> dict | None:
@@ -472,32 +504,37 @@ class GmailService:
 
         me = self._my_addresses(acc)
         candidates: list[ParsedMessage] = []
-        for raw in await asyncio.gather(*(one(t) for t in thread_ids[: limit * 2])):
-            if not raw:
+        for thread in await asyncio.gather(*(one(t) for t in thread_ids)):
+            if not thread:
                 continue
-            msgs = sorted((parse_message(m) for m in raw.get("messages") or [] if isinstance(m, dict)),
+            msgs = sorted((parse_message(m) for m in thread.get("messages") or [] if isinstance(m, dict)),
                           key=lambda m: m.date or datetime.min.replace(tzinfo=self._tz(acc)))  # fmt: skip
-            if not msgs or not self._from_me(acc, msgs[-1]):
+            # The latest message that counts: automatic messages from others aren't answers.
+            meaningful = [m for m in msgs if self._from_me(acc, m) or not ea.is_automated(m)[0]]
+            if not meaningful or not self._from_me(acc, meaningful[-1]):
                 continue
-            if not any(a.email and a.email not in me for a in [*msgs[-1].to, *msgs[-1].cc]):
-                continue
-            candidates.append(msgs[-1])
+            last = meaningful[-1]
+            if not any(a.email and a.email not in me for a in [*last.to, *last.cc]):
+                continue  # sent only to yourself
+            candidates.append(last)
         # Only my latest message is read in full, to judge whether it asks anything; it isn't stored.
-        for last in await asyncio.gather(*(full(m.id) for m in candidates)):
-            if last is None:
+        out: list[EmailSummary] = []
+        for mine in await asyncio.gather(*(full(m.id) for m in candidates)):
+            if mine is None:
                 continue
-            exp = ea.expected_response(last, me | {last.sender.email or ""})
+            exp = ea.expected_response(mine, me | {mine.sender.email or ""})
             if not exp.expects_response:
                 continue
-            s = self._summary(acc, last, "body")
-            s.category, s.response_expected = ea.WAITING, False
-            s.waiting_on = [Person.of(a) for a in [*last.to, *last.cc] if a.email in exp.waiting_on]
-            s.reasons = [exp.reason + "; no reply in this conversation yet."]
-            s.action_items, s.deadline, s.deadline_note = [], None, ea.NO_DEADLINE
-            out.append(s)
-            if len(out) >= limit:
-                break
-        return out
+            item = self._summary(acc, mine, "body")
+            item.category, item.response_expected = ea.WAITING, False
+            item.waiting_on = [Person.of(p) for p in [*mine.to, *mine.cc] if p.email in exp.waiting_on]
+            item.reasons = [exp.reason + "; no reply in this conversation yet."]
+            item.action_items, item.deadline, item.deadline_note = [], None, ea.NO_DEADLINE
+            out.append(item)
+        out.sort(key=lambda w: (-(w.date.timestamp() if w.date else 0), w.thread_id))
+        logger.info("Gmail %s account %s: waiting over %d conversation(s), %d found, truncated %s.",
+                    acc.label, acc.id, len(thread_ids), len(out), truncated)  # fmt: skip
+        return WaitingResult(items=out, lookback_days=lookback, examined=len(thread_ids), truncated=truncated), acc
 
     async def briefing(self, selector: str, section_limit: int | None = None, scan: int | None = None) -> Briefing:
         acc = self.account(selector)
@@ -517,8 +554,8 @@ class GmailService:
         buckets: dict[str, list[EmailSummary]] = {c: [] for c in ea.CATEGORIES}
         for s in best.values():
             buckets[s.category].append(s)
-        waiting = await self.waiting(selector, per, exclude=set(best))
-        buckets[ea.WAITING] = waiting
+        waiting, _ = await self.waiting_scan(selector, exclude=set(best))
+        buckets[ea.WAITING] = waiting.items
         titles = [(ea.URGENT, "Important unread"), (ea.REPLY, "Needs your reply"), (ea.ACTION, "Action required"),
                   (ea.WAITING, "Waiting for others"), (ea.FYI, "For your information")]  # fmt: skip
         sections = []
@@ -527,7 +564,8 @@ class GmailService:
             sections.append(BriefingSection(title=title, category=cat, total=len(items), items=items[:per]))
         logger.info("Gmail %s account %s: briefing over %d unread message(s).", acc.label, acc.id, len(msgs))
         return Briefing(account=self._ref(acc), generated_at=self._now(acc), unread_examined=len(msgs),
-                        more_unread=bool(data.get("nextPageToken")), sections=sections)  # fmt: skip
+                        more_unread=bool(data.get("nextPageToken")), sections=sections,
+                        waiting_truncated=waiting.truncated)  # fmt: skip
 
     async def action_items(self, selector: str, search: EmailSearch | None = None, limit: int | None = None) -> ActionItemList:
         acc = self.account(selector)

@@ -62,7 +62,9 @@ from app.nlu.proposals import (
 )
 from app.integrations.google.errors import AccountUnavailable, CalendarUnavailable
 from app.nlu import calendar_replies as CR
+from app.nlu import briefing_replies as BRF
 from app.nlu import email_replies as ER
+from app.services import briefing_summary as BS
 from app.nlu.email_query import parse_email_query
 from app.nlu.calendar_query import parse_calendar_query
 from app.nlu.replies import fmt_date, render
@@ -101,6 +103,7 @@ _SUMMARY_ACTION_CLAIM = re.compile(
 )
 EPHEMERAL_PLACEHOLDER = "[Gmail results were shown here. Email content isn't stored; ask again to see it.]"
 _MAX_OPTIONS = 10
+BRIEFING_REUSE = timedelta(minutes=10)  # a follow-up within this reuses the conversation's briefing
 
 
 @dataclass
@@ -119,6 +122,7 @@ class Assistant:
         self, llm: LLMClient, clock: Clock, timezone: str, store: PendingStore | None = None,
         services=None, history_messages: int = 10, max_direct_action_chars: int = 400,
         notifications_active: bool | Callable[[], bool] = False, calendar=None, gmail=None, drafts=None,
+        briefing=None, briefing_summary=None,
     ) -> None:  # fmt: skip
         self.llm = llm
         self.clock = clock
@@ -136,6 +140,11 @@ class Assistant:
         # Phase 9.1: Gmail drafts (DraftService) or None. Chat can create and show drafts and
         # *prepare* a send approval; it can never approve or send.
         self.drafts = drafts
+        # Phase 10: the daily briefing (BriefingService, read-only) and its summarizer, or None.
+        # The last briefing of each conversation is kept in memory (never stored) for follow-ups.
+        self.briefing = briefing
+        self.briefing_summary = briefing_summary
+        self._briefings: dict[str, Any] = {}
         # Phase 9.2: replies, reply-all and forwards (draft + pending approval; never sent from chat).
         from app.agent.email_actions import EmailActions
 
@@ -252,6 +261,13 @@ class Assistant:
         # approval (answered, never acted on). Then reply / reply-all / forward, decided in code.
         if self.drafts is not None and self.services is not None:
             ep = self.email_actions.pending(cid)
+            # Phase 10.7.1: a clear briefing request is answered as a briefing, never taken as email
+            # text. The email question stays open (carried on this reply) so its answer can follow.
+            if ep is not None and rule == Intent.DAILY_BRIEFING and BRF.is_request(message):
+                brief = await self._daily_briefing(cid, message, now)
+                brief.meta["email_pending"] = ep
+                brief.reply += "\n" + (BRF.STILL_WAITING if ep.get("stage") in ("content", "note") else BRF.STILL_OPEN)
+                return brief
             if ep is not None and (rule is None or (ep.get("stage") in ("content", "note") and rule not in _EMAIL_ACTIONS
                                                     and rule != Intent.UNDO)):  # fmt: skip
                 out = await self.email_actions.resume(cid, message, ep)
@@ -268,6 +284,11 @@ class Assistant:
             return await self._show_draft(cid)
         if rule == Intent.SEND_DRAFT:
             return await self._send_draft(cid)
+        # Phase 10: the daily briefing, read-only and decided in code.
+        if rule == Intent.DAILY_BRIEFING:
+            return await self._daily_briefing(cid, message, now)
+        if rule in (None, Intent.QUERY_EMAIL, Intent.QUERY_CALENDAR) and self.briefing is not None and BRF.is_ambiguous(message):
+            return AssistantReply(BRF.CLARIFY, Intent.DAILY_BRIEFING, cid, data={"briefing": {"clarify": True}})
         # Phase 7: email requests are handled in code, without the model choosing anything.
         if rule == Intent.MODIFY_EMAIL:
             proposal = ActionProposal(intent=rule, timezone=self.timezone, status="unsupported")
@@ -780,7 +801,7 @@ class Assistant:
                 text = ER.action_items(r, today)
             elif q.kind == "waiting":
                 items = await G.waiting(acc.id)
-                text = ER.waiting(items, acc, today, G.settings.gmail_waiting_days)
+                text = ER.waiting(items, acc, today, G.waiting_lookback_days())
             elif q.kind == "needs_reply":
                 r = await G.search(acc.id, search(in_inbox=True) if q.filtered else EmailSearch(unread=True, in_inbox=True),
                                    analyse_bodies=True)  # fmt: skip
@@ -818,6 +839,48 @@ class Assistant:
         if refs is not None:  # what "this email" refers to next (ids only)
             ephemeral = {**ephemeral, "email_refs": {"account": acc.label, "items": refs}}
         return AssistantReply(text, intent, cid, data={"gmail_query": q.kind}, meta=ephemeral)
+
+    async def _daily_briefing(self, cid: str, message: str, now: datetime) -> AssistantReply:
+        """The whole briefing (with the model summary, template fallback) or one part of it.
+
+        A focused follow-up reuses this conversation's briefing while it is fresh (same day, at most
+        BRIEFING_REUSE old) and says when it was built; otherwise the briefing is built once, here.
+        Shown once and not stored (it quotes email subjects). Nothing is ever changed."""
+        intent = Intent.DAILY_BRIEFING
+        if self.briefing is None:
+            return AssistantReply("The daily briefing isn't available right now.", intent, cid)
+        focus = BRF.focus_of(message)
+        cached = self._briefings.get(cid)
+        today = now.astimezone(self.briefing.tz).date()
+        reused = (focus != "full" and cached is not None and cached.date == today
+                  and timedelta(0) <= now - cached.generated_at <= BRIEFING_REUSE)  # fmt: skip
+        b: Any
+        if reused:
+            b = cached
+        else:
+            try:
+                b = await self.briefing.build()
+            except Exception as exc:
+                logger.warning("Daily briefing failed (%s).", type(exc).__name__)
+                return AssistantReply("I couldn't put your briefing together right now. " + BRF.READ_ONLY, intent, cid)
+            self._briefings.pop(cid, None)
+            self._briefings[cid] = b
+            while len(self._briefings) > 50:  # bounded: oldest conversations first
+                self._briefings.pop(next(iter(self._briefings)))
+        if focus == "full":
+            out: Any = await self.briefing_summary.summarize(b) if self.briefing_summary is not None else b
+            text = out.summary or BS.template_summary(b)
+            source = out.summary_source if out.summary else "template"
+        else:
+            text = BRF.RENDER[focus](b)
+            source = "none"
+            if reused:
+                text = BRF.freshness(b, now) + "\n" + text
+        text += "\n" + BRF.READ_ONLY
+        data = {"briefing": {"focus": focus, "date": b.date.isoformat(), "generated_at": b.generated_at.isoformat(),
+                             "complete": b.complete, "reused": reused, "summary_source": source,
+                             "sources": [{"source": s.source.value, "status": s.status, "reason": s.reason} for s in b.sources]}}  # fmt: skip
+        return AssistantReply(text, intent, cid, data=data, meta={"ephemeral": True})
 
     async def _summarise_thread(self, t) -> str | None:
         """Optional model summary of a retrieved conversation; None means use the extractive one.

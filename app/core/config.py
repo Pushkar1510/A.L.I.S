@@ -119,7 +119,19 @@ class Settings(BaseSettings):
     gmail_send_enabled: bool = False
     gmail_briefing_scan: int = Field(default=40, ge=1, le=100)  # unread inbox messages examined
     gmail_briefing_section_limit: int = Field(default=5, ge=1, le=50)
-    gmail_waiting_days: int = Field(default=7, ge=1, le=60)  # look-back for "waiting for response"
+    # Phase 10 unified briefing: missed or failed reminders from this many past days are shown.
+    briefing_missed_reminder_days: int = Field(default=7, ge=1, le=90)
+    # A meeting starting within this many minutes needs attention now.
+    briefing_soon_minutes: int = Field(default=60, ge=1, le=24 * 60)
+    # The model's briefing summary must arrive within this many seconds, or the template is used.
+    briefing_summary_timeout_seconds: float = Field(default=90.0, gt=0, le=120)  # CPU-only: ~21 s warm, ~70 s cold
+    # "Waiting for response": a conversation becomes overdue once you wrote this many days ago.
+    gmail_waiting_days: int = Field(default=7, ge=1, le=60)
+    # How far back sent mail is searched for unanswered conversations (never less than gmail_waiting_days).
+    gmail_waiting_lookback_days: int = Field(default=30, ge=1, le=365)
+    # At most this many sent messages are listed (newest first, across pages); their conversations are
+    # examined. When more sent mail exists in the look-back, the waiting list is reported as incomplete.
+    gmail_waiting_scan: int = Field(default=50, ge=1, le=200)
     gmail_action_scan: int = Field(default=25, ge=1, le=100)
     gmail_thread_max_messages: int = Field(default=50, ge=1, le=200)
     gmail_fetch_concurrency: int = Field(default=5, ge=1, le=10)

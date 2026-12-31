@@ -13,6 +13,7 @@ inclusive `end_date`.
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -58,6 +59,11 @@ class CalendarEvent(BaseModel):
     organizer: str | None = None
     my_response: str | None = None
     html_link: str | None = None
+    # Read-only (Phase 10): "transparent" means "show as free" (doesn't block time); Google's
+    # default, when the field is missing, is opaque. iCalUID is shared by the copies of one
+    # meeting in different calendars.
+    transparency: Literal["opaque", "transparent"] = "opaque"
+    ical_uid: str | None = None
 
     def sort_key(self, tz: ZoneInfo) -> datetime:
         if self.all_day:
@@ -157,6 +163,8 @@ def parse_event(raw: dict, tz: ZoneInfo) -> CalendarEvent | None:
         organizer=((raw.get("organizer") or {}).get("displayName") or (raw.get("organizer") or {}).get("email")),
         my_response=me.response if me else None,
         html_link=raw.get("htmlLink") if str(raw.get("htmlLink", "")).startswith("https://") else None,
+        transparency="transparent" if raw.get("transparency") == "transparent" else "opaque",
+        ical_uid=str(raw["iCalUID"])[:1024] if isinstance(raw.get("iCalUID"), str) and raw["iCalUID"] else None,
     )  # fmt: skip
 
 

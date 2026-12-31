@@ -42,6 +42,7 @@ class Intent(StrEnum):
     REPLY_EMAIL = "reply_email"  # Phase 9.2
     REPLY_ALL_EMAIL = "reply_all_email"
     FORWARD_EMAIL = "forward_email"
+    DAILY_BRIEFING = "daily_briefing"  # Phase 10: the unified daily briefing (read-only)
 
 
 # Intents that change stored data.
@@ -58,9 +59,35 @@ _REM = r"reminders?"
 _NOT_QUESTION = (r"^(?!\s*(?:do|did|does|should|must|have|has|who|which|what|when|any|is|are|was|were)\b)"
                  r"(?!.*\b(?:needs?\s+(?:a\s+|my\s+)?(?:reply|response|answer)|waiting\s+(?:on|for))\b)")
 
+# Phase 10: the daily briefing. Only clear briefing questions about today, never a request to do
+# something, about a task by name, or about another day (those keep their own rules: tasks, Gmail, Calendar).
+_NO_ACTION_OR_OTHER_DAY = (
+    r"^(?!.*\b(?:add|create|make|new|send|draft|write|reply|respond|forward|schedule|book|remind|cancel|delete|"
+    r"remove|move|reschedule|mark|complete|snooze|dismiss|accept|decline|tomorrow|yesterday|tonight|"
+    r"update|change|rename|edit|set|postpone|push|shift|finish|close|tasks?|to-?dos?|"
+    r"next\s+(?:week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|last\s+week|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)"
+)
+BRIEFING_CUES = (
+    r"\b(?:daily|morning|day'?s|today'?s)\s+(?:briefing|brief|summary|overview|rundown|digest)\b"
+    r"|^\s*(?:(?:please|can\s+you|could\s+you)\s+)?(?:give\s+me\s+|show\s+me\s+|get\s+me\s+)?(?:my\s+|a\s+|the\s+)?"
+    r"briefing(?:\s+for\s+today)?(?:\s+please)?\s*[.?!]?\s*$"
+    r"|^\s*(?:please\s+)?brief\s+me(?:\s+(?:on|for)\s+(?:today|my\s+day))?(?:\s+please)?\s*[.?!]?\s*$"
+    r"|\bwhat(?:'s|\s+is)\s+important\s+(?:for\s+)?today\b|\bwhat\s+(?:should|do)\s+i\s+(?:focus\s+on|prioriti[sz]e)\b"
+    r"|\btop\s+(?:three\s+|3\s+)?priorit(?:y|ies)\b|\bmy\s+priorities\b"
+    r"|\b(?:meeting|calendar|schedule|scheduling)\s+(?:conflicts?|clash(?:es)?|overlaps?)\b"
+    r"|\b(?:conflicts?|clash(?:es)?|overlap(?:s|ping)?)\b[^.?!\n]*\b(?:meetings?|calendar|schedule)\b"
+    r"|\bmeetings?\b[^.?!\n]*\b(?:conflict|clash|overlap)\w*\b|\bdouble[\s-]+booked\b"
+    r"|\bdo\s+i\s+have\s+(?:any\s+)?meetings?\s+today\b|\bany\s+meetings?\s+today\b"
+    r"|\b(?:which|what)\s+e-?mails?\s+(?:need|require)s?\s+(?:my\s+)?attention\b"
+    r"|\be-?mails?\s+(?:that\s+)?(?:need|require)s?\s+(?:my\s+)?attention\b|\bwhat\s+needs\s+my\s+attention\b"
+    r"|\bwhat(?:'s|\s+is)\s+overdue\s+today\b|\boverdue\s+today\b"
+)
+
 # Ordered by priority: the first matching rule wins.
 _RULES: list[tuple[Intent, re.Pattern[str]]] = [
     (Intent.UNDO, re.compile(r"^\s*(?:please\s+)?(?:undo|revert)\b|\bundo\s+(?:that|it|the\s+last|my\s+last)\b|\btake\s+that\s+back\b", re.I)),
+    (Intent.DAILY_BRIEFING, re.compile(_NO_ACTION_OR_OTHER_DAY + rf"(?:.*?)(?:{BRIEFING_CUES})", re.I)),
     # Reminder management (before creation: "cancel my Rahul reminder" also contains "reminder").
     (Intent.SNOOZE_REMINDER, re.compile(r"\bsnooze\b", re.I)),
     (Intent.DISMISS_REMINDER, re.compile(rf"\b(?:dismiss|acknowledge)\b|\bclear\b{_S}\b{_REM}\b", re.I)),

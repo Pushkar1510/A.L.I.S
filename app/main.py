@@ -19,6 +19,7 @@ import httpx
 from app.api.routes import (
     accounts,
     approvals,
+    briefing,
     calendar,
     chat,
     conversations,
@@ -113,6 +114,14 @@ def create_app(
         app.state.google = google
         app.state.calendar = CalendarService(google, app_clock, settings.timezone, settings)
         app.state.gmail = GmailService(google, app_clock, settings.timezone, settings)  # Phase 7: read-only
+        # Phase 10: the unified daily briefing (read-only: tasks, reminders, calendar, work Gmail).
+        from app.services.briefing import BriefingService
+
+        app.state.briefing = BriefingService(services.tasks, services.reminders, app_clock, settings,
+                                             app.state.calendar, app.state.gmail)  # fmt: skip
+        from app.services.briefing_summary import BriefingSummarizer
+
+        app.state.briefing_summary = BriefingSummarizer(app.state.llm, settings)  # the existing model client
         # Phase 9.1: drafts, and (only if enabled) real sending of approved emails.
         from app.integrations.google.gmail_write import GmailWriteAPI
         from app.security.policy import ActionType
@@ -149,6 +158,8 @@ def create_app(
             calendar=app.state.calendar,
             gmail=app.state.gmail,
             drafts=app.state.drafts,
+            briefing=app.state.briefing,
+            briefing_summary=app.state.briefing_summary,
         )
         try:
             yield
@@ -241,6 +252,7 @@ def create_app(
     app.include_router(accounts.router)
     app.include_router(calendar.router)
     app.include_router(gmail.router)
+    app.include_router(briefing.router)
     app.include_router(gmail_drafts.router)
     app.include_router(approvals.router)
     app.include_router(approvals.page_router)
