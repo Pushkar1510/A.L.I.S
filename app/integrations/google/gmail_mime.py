@@ -99,7 +99,8 @@ def parse_raw(raw: str) -> ParsedDraft:
             attachments.append(ctype)  # inline images etc.: not supported for sending
     return ParsedDraft(
         sender=(_addrs(msg.get_all("From")) or [""])[0], to=_addrs(msg.get_all("To")), cc=_addrs(msg.get_all("Cc")),
-        bcc=_addrs(msg.get_all("Bcc")), subject=str(msg.get("Subject") or ""), body=body,
+        bcc=_addrs(msg.get_all("Bcc")), subject=str(msg.get("Subject") or "").strip(),  # folding can leave a leading space; payloads strip too
+        body=body,
         message_id=(str(msg.get("Message-ID")).strip() if msg.get("Message-ID") else None),
         has_html=has_html, attachments=attachments,
         in_reply_to=(str(msg.get("In-Reply-To")).strip() if msg.get("In-Reply-To") else None),

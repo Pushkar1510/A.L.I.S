@@ -581,6 +581,19 @@ class ApprovalController:
                 out.append(self.out(r))
             return out
 
+    def draft_origin(self, account_id: str, draft_id: str) -> dict[str, Any] | None:
+        """What ALIS recorded when it created this Gmail draft (kind, original id and identity hash),
+        from the append-only audit log; None if ALIS didn't create it (or the record is missing)."""
+        with self.db.session() as s:
+            rows = s.scalars(select(AuditEvent).where(
+                AuditEvent.owner_id == self.owner, AuditEvent.event == "auto_executed",
+                AuditEvent.action_type == ActionType.EMAIL_DRAFT.value, AuditEvent.account_id == account_id,
+            ).order_by(AuditEvent.id.desc()).limit(2000))  # fmt: skip
+            for r in rows:
+                if isinstance(r.details, dict) and r.details.get("draft_id") == draft_id:
+                    return dict(r.details)
+        return None
+
     def audit_trail(self, limit: int = 100, approval_id: str | None = None) -> list[AuditOut]:
         with self.db.session() as s:
             q = select(AuditEvent).where(AuditEvent.owner_id == self.owner)

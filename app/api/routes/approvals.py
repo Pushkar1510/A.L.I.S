@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.api.routes.accounts import local_only
+from app.security.payloads import OriginalMessage
 from app.security.policy import REGISTRY
 from app.services.approvals import ApprovalController, ApprovalOut, AuditOut
+
 
 def json_only(request: Request) -> None:
     """Approval changes: a JSON body only (origin checks are done by the request guard)."""
@@ -155,8 +158,44 @@ def cancel(approval_id: str, body: ConfirmBody, ctl: Ctl):
 
 def _rows(pairs: list[tuple[str, Any]]) -> str:
     e = html.escape
-    return "".join(f"<tr><th>{e(k)}</th><td>{e(', '.join(v) if isinstance(v, list) else str(v) if v not in (None, '') else '—')}</td></tr>"
+    return "".join(f"<tr><th>{e(k)}</th><td>{e(', '.join(v) if isinstance(v, list) and v else str(v) if v not in (None, '', []) else '—')}</td></tr>"
                    for k, v in pairs)  # fmt: skip
+
+
+_KIND = {"email.send": "New email", "email.reply": "Reply", "email.reply_all": "Reply all", "email.forward": "Forward"}
+_TARGET = {"sender": "The original sender (From)", "reply_to": "The address the sender asked replies to go to (Reply-To)",
+           "list": "The mailing list", "own_recipients": "The recipients of your own original email"}
+_FORWARD_MARKER = "---------- Forwarded message ---------"
+_QUOTE_START = re.compile(r"\n\nOn [^\n]{0,400} wrote:\n(?=>)")
+
+
+def _original_problem(m: dict[str, Any], action: str) -> str | None:
+    """A reply/forward whose bound original is missing or malformed can't be reviewed or run."""
+    if action not in ("email.reply", "email.reply_all", "email.forward"):
+        return None
+    o = m.get("original")
+    if not isinstance(o, dict):
+        return "The original email this answers or forwards is missing from the request."
+    try:
+        OriginalMessage(**o)
+    except (ValidationError, TypeError):
+        return "The details of the original email in this request are malformed."
+    if action != "email.forward" and m.get("thread_id") != o.get("thread_id"):
+        return "This reply's conversation doesn't match the original email's."
+    return None
+
+
+def _sections(action: str, body: str) -> list[tuple[str, str, str]]:
+    """The body split, without changing a character, into what you wrote and what is quoted or
+    forwarded: [(label, css class, text)]. Joined in order, the texts are exactly the body."""
+    if action == "email.forward" and _FORWARD_MARKER in body:
+        i = body.index(_FORWARD_MARKER)
+        parts = [("Your introduction", "mine", body[:i]), ("Forwarded email (as it will be included)", "quoted", body[i:])]
+    elif action in ("email.reply", "email.reply_all") and (q := _QUOTE_START.search(body)):
+        parts = [("Your reply", "mine", body[:q.start()]), ("Quoted original", "quoted", body[q.start():])]
+    else:
+        parts = [("Message", "mine", body)]
+    return [x for x in parts if x[2]]
 
 
 def _details(a: ApprovalOut) -> str:
@@ -164,12 +203,38 @@ def _details(a: ApprovalOut) -> str:
     e = html.escape
     if "message" in p:
         m = p["message"]
-        body = m.get("body")
-        rows = _rows([("From", m.get("from")), ("To", m.get("to")), ("Cc", m.get("cc")), ("Bcc", m.get("bcc")),
-                      ("Subject", m.get("subject")), ("Attachments", [x["filename"] for x in m.get("attachments", [])]),
-                      ("Gmail draft", m.get("draft_id")), ("Message-ID", m.get("message_id"))])  # fmt: skip
-        shown = f"<pre>{e(body)}</pre>" if body is not None else "<p><i>The body is no longer stored (only its SHA-256).</i></p>"
-        return f"<table>{rows}</table><h3>Complete message</h3>{shown}"
+        body, action = m.get("body"), a.action_type
+        o = m.get("original") if isinstance(m.get("original"), dict) else {}
+        pairs: list[tuple[str, Any]] = [("Type", _KIND.get(action, action))]
+        if action in ("email.reply", "email.reply_all"):
+            pairs += [("Replying to", o.get("sender")), ("Original subject", o.get("subject")),
+                      ("Original date", o.get("date")), ("Original message", f"{o.get('gmail_id')} · {o.get('message_id')}"),
+                      ("Conversation", m.get("thread_id")),
+                      ("Addressed to", _TARGET.get(m.get("reply_target") or "", "Not recorded (this request predates that record; not verified)")
+                       + (" (mailing list)" if m.get("via_list") and m.get("reply_target") != "list" else "")),
+                      ("In-Reply-To", m.get("in_reply_to")), ("References", " ".join(m.get("references") or []))]  # fmt: skip
+        elif action == "email.forward":
+            pairs += [("Forwarding", o.get("sender")), ("Original subject", o.get("subject")), ("Original date", o.get("date")),
+                      ("Original message", f"{o.get('gmail_id')} · {o.get('message_id')}"),
+                      ("Original conversation", o.get("thread_id")),
+                      ("Conversation", "A new conversation (not added to the original's)")]  # fmt: skip
+        dest = "Forward to (you chose these)" if action == "email.forward" else "To"
+        pairs += [("From", m.get("from")), (dest, m.get("to")), ("Cc", m.get("cc")),
+                  ("Bcc (hidden from the other recipients)", m.get("bcc")), ("Subject", m.get("subject")),
+                  ("Attachments", [x["filename"] for x in m.get("attachments", [])] or "None: no attachments are included"),
+                  ("Gmail draft", m.get("draft_id")), ("Message-ID", m.get("message_id"))]  # fmt: skip
+        rows = _rows(pairs)
+        if body is None:
+            shown = "<p><i>The body is no longer stored (only its SHA-256).</i></p>"
+        else:
+            parts = _sections(action, body)
+            shown = "".join(f"<h4>{e(label)}</h4><pre class='{cls}'>{e(text)}</pre>" for label, cls, text in parts)
+            if len(parts) > 1:
+                shown = ("<p>The parts below are sent together, in this order, exactly as shown; nothing is left out. "
+                         "Email content is shown as plain text: nothing in it is run or loaded.</p>") + shown  # fmt: skip
+        problem = _original_problem(m, action)
+        warn = f"<p class='bad'>{e(problem)} It can't be approved or run.</p>" if problem else ""
+        return f"{warn}<table>{rows}</table><h3>Complete message (exactly what will be sent)</h3>{shown}"
     if "calendar" in p:
         c = p["calendar"]
         ev = c.get("event") or c.get("changes") or {}
@@ -182,8 +247,20 @@ def _details(a: ApprovalOut) -> str:
     return f"<pre>{e(json.dumps(p, indent=2, ensure_ascii=False))}</pre>"
 
 
+def _account_ok(request: Request, acc: dict[str, Any]) -> bool:
+    """An external request is only actionable for the connected account it was made for."""
+    if not acc:
+        return True  # local action
+    try:
+        cur = request.app.state.google.accounts.get(acc.get("id") or "")
+    except Exception:  # noqa: BLE001 - unknown or removed account
+        return False
+    return (cur.id == acc.get("id") and cur.status == "connected"
+            and (cur.email or "").lower() == (acc.get("email") or "").lower())
+
+
 @page_router.get("/approvals/{approval_id}", response_class=HTMLResponse)
-def review_page(approval_id: str, ctl: Ctl):
+def review_page(approval_id: str, ctl: Ctl, request: Request):
     a = ctl.get(approval_id)
     e, nonce = html.escape, secrets.token_urlsafe(16)
     acc = a.payload.get("account") or {}
@@ -193,9 +270,16 @@ def review_page(approval_id: str, ctl: Ctl):
                    ("No: approving and running this really sends it from your Gmail account" if a.external else "No")),
                   ("Expires", a.expires_at.isoformat()), ("Payload hash", a.payload_hash)])  # fmt: skip
     buttons, warning = "", ""
+    m = a.payload.get("message") if isinstance(a.payload.get("message"), dict) else None
+    blocked = (m is not None and _original_problem(m, a.action_type) is not None) or not _account_ok(request, acc)
     if a.integrity != "ok":  # no controls at all for a record that fails its integrity check
         warning = ("<p style='color:#a00;font-weight:bold'>This request was altered outside ALIS. It can't be "
                    "approved or run, and its details below may not be what ALIS prepared.</p>")  # fmt: skip
+    elif blocked:
+        warning = ("<p class='bad'>This request can't be approved or run here: its account or original email "
+                   "doesn't check out (details below).</p>")  # fmt: skip
+        if a.status in ("pending", "approved"):
+            buttons = '<button data-do="reject">Reject</button>' if a.status == "pending" else '<button data-do="cancel">Cancel</button>'
     elif a.status == "pending":
         buttons = '<button data-do="approve">Approve exactly this</button> <button data-do="reject">Reject</button>'
     elif a.status == "outcome_unknown":
@@ -217,7 +301,8 @@ for (const b of document.querySelectorAll('button[data-do]')) b.addEventListener
 </script>"""
     body = (f"<!doctype html><html><head><meta charset='utf-8'><title>ALIS approval</title>"
             "<style>body{font-family:system-ui;max-width:52rem;margin:2rem auto;padding:0 1rem}th{text-align:left;padding-right:1rem;vertical-align:top}"
-            "pre{white-space:pre-wrap;background:#f4f4f4;padding:1rem;border-radius:6px}button{font-size:1rem;padding:.4rem 1rem}</style></head>"
+            "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f4f4;padding:1rem;border-radius:6px}"
+            "pre.quoted{background:#eef2f7;border-left:4px solid #8899aa}.bad{color:#a00;font-weight:bold}button{font-size:1rem;padding:.4rem 1rem}</style></head>"
             f"<body>{warning}<h1>{e(a.summary)}</h1><table>{rows}</table>{_details(a)}<p>{buttons}</p><p id='out'></p>"
             f"{script if buttons else ''}</body></html>")  # fmt: skip
     csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; img-src 'none'"

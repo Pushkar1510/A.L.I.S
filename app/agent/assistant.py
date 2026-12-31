@@ -136,6 +136,10 @@ class Assistant:
         # Phase 9.1: Gmail drafts (DraftService) or None. Chat can create and show drafts and
         # *prepare* a send approval; it can never approve or send.
         self.drafts = drafts
+        # Phase 9.2: replies, reply-all and forwards (draft + pending approval; never sent from chat).
+        from app.agent.email_actions import EmailActions
+
+        self.email_actions = EmailActions(self)
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
     @property
@@ -189,15 +193,13 @@ class Assistant:
         if result.meta.get("ephemeral"):
             # Phase 7: replies quoting Gmail content are shown once and never stored, so email
             # text doesn't persist in the database or come back to the model as history.
-            meta = {"ephemeral": True, "operation_id": None, "data": None}
-            if result.meta.get("draft_ref"):  # which draft (account + id) this conversation is about; no content
-                meta["draft_ref"] = result.meta["draft_ref"]
+            meta = {"ephemeral": True, "operation_id": None, "data": None, **_refs(result.meta)}
             convs.add_message(cid, MessageRole.ASSISTANT, EPHEMERAL_PLACEHOLDER, intent=result.intent.value, meta=meta)
             return result
         convs.add_message(
             cid, MessageRole.ASSISTANT, result.reply, intent=result.intent.value,
             meta={"operation_id": result.operation_id, "data": result.data,
-                  "proposal_status": result.proposal.status if result.proposal else None},
+                  "proposal_status": result.proposal.status if result.proposal else None, **_refs(result.meta)},
         )  # fmt: skip
         return result
 
@@ -246,6 +248,21 @@ class Assistant:
             self._drop_approval(pending)
             pending = None
 
+        # Phase 9.2: an answer to ALIS's last email question, or "yes"/"did it send?" about an email
+        # approval (answered, never acted on). Then reply / reply-all / forward, decided in code.
+        if self.drafts is not None and self.services is not None:
+            ep = self.email_actions.pending(cid)
+            if ep is not None and (rule is None or (ep.get("stage") in ("content", "note") and rule not in _EMAIL_ACTIONS
+                                                    and rule != Intent.UNDO)):  # fmt: skip
+                out = await self.email_actions.resume(cid, message, ep)
+                if out is not None:
+                    return out
+            if rule in (None, Intent.SEND_DRAFT):
+                note = self.email_actions.approval_note(cid, message)
+                if note is not None:
+                    return note
+        if rule in _EMAIL_ACTIONS:
+            return await self.email_actions.handle(cid, message, rule)
         # Phase 9.1: the conversation's Gmail draft. Handled in code; the model chooses nothing.
         if rule == Intent.SHOW_DRAFT:
             return await self._show_draft(cid)
@@ -742,7 +759,13 @@ class Assistant:
         q = parse_email_query(message, G.settings.email_aliases, today)
         if q.role_unresolved:
             return AssistantReply(ER.ask_alias(q.role), intent, cid)
-        ephemeral = {"ephemeral": True}
+        # Every email answer replaces what "this email" refers to; views that show no single
+        # selectable email (briefing, action items, waiting, nothing found, errors) clear it, so a
+        # later "reply to this" can never pick an email from an older, no-longer-visible list.
+        cleared = {"email_refs": {"account": acc.label, "items": []}}
+        ephemeral: dict = {"ephemeral": True, **cleared}
+        shown: list = []
+        refs: list | None = None
 
         def search(**extra) -> EmailSearch:
             return EmailSearch(sender=q.sender, keywords=q.keywords, after=q.after, before=q.before,
@@ -763,27 +786,37 @@ class Assistant:
                                    analyse_bodies=True)  # fmt: skip
                 items = [s for s in r.messages if s.category in ("URGENT", "NEEDS REPLY", "ACTION REQUIRED")]
                 text = ER.needs_reply(items, acc, today)
+                shown = items[:ER.MAX_LISTED]
             elif q.kind == "thread":
                 t = await G.latest_thread(acc.id, search() if q.filtered else None)
                 if t is None:
                     what = f"a conversation about “{q.keywords}”" if q.keywords else "a recent conversation"
                     return AssistantReply(ER.not_found(what, acc), intent, cid, meta=ephemeral)
                 text = ER.thread(t, today, await self._summarise_thread(t))
+                latest = next((m for m in reversed(t.messages) if not m.from_me), None) or t.latest
+                refs = [{"id": latest.id, "thread_id": t.id}] if latest else []
             elif q.kind == "search":
                 r = await G.search(acc.id, search())
                 what = " ".join(x for x in [f"from {q.sender}" if q.sender else "", f"about “{q.keywords}”" if q.keywords else ""] if x)
                 text = ER.listing(r, today, f"Emails {what}".strip(), f"I found no emails {what}".strip())
+                shown = r.messages[:ER.MAX_LISTED]
             elif q.kind == "unread":
                 r = await G.unread(acc.id)
                 text = ER.listing(r, today, "Unread emails", "You have no unread emails")
+                shown = r.messages[:ER.MAX_LISTED]
             else:
                 r = await G.inbox(acc.id)
                 text = ER.listing(r, today, "Recent emails", "Your inbox is empty")
+                shown = r.messages[:ER.MAX_LISTED]
         except (CalendarUnavailable, AccountUnavailable) as exc:  # GmailUnavailable is a CalendarUnavailable
             logger.warning("Gmail query failed for %s account: %s", acc.label, type(exc).__name__)
-            return AssistantReply(ER.unavailable(acc.label, exc), intent, cid, meta={"gmail_error": True})
+            return AssistantReply(ER.unavailable(acc.label, exc), intent, cid, meta={"gmail_error": True, **cleared})
         except (InvalidOperationError, ValidationError) as exc:
-            return AssistantReply(f"I couldn't search for that: {exc}", intent, cid)
+            return AssistantReply(f"I couldn't search for that: {exc}", intent, cid, meta=cleared)
+        if shown:
+            refs = [{"id": m.id, "thread_id": m.thread_id} for m in shown]
+        if refs is not None:  # what "this email" refers to next (ids only)
+            ephemeral = {**ephemeral, "email_refs": {"account": acc.label, "items": refs}}
         return AssistantReply(text, intent, cid, data={"gmail_query": q.kind}, meta=ephemeral)
 
     async def _summarise_thread(self, t) -> str | None:
@@ -879,8 +912,14 @@ class Assistant:
         if self.drafts is None or ref is None:
             return AssistantReply("There's no Gmail draft in this conversation to send. Ask me to draft one first.",
                                   Intent.SEND_DRAFT, cid)  # fmt: skip
+        from app.agent.email_actions import ACTION
+
         try:
-            a = await self.drafts.propose_send(ref["account"], ref["draft_id"], conversation_id=cid)
+            if ref.get("kind") in ACTION:  # a reply / reply-all / forward: prepared as exactly that
+                a = await self.drafts.propose_threaded(ref["account"], ref["draft_id"], ACTION[ref["kind"]],
+                                                       ref["original_message_id"], conversation_id=cid)  # fmt: skip
+            else:
+                a = await self.drafts.propose_send(ref["account"], ref["draft_id"], conversation_id=cid)
         except (AccountUnavailable, CalendarUnavailable, InvalidOperationError, ConflictError, PermissionDenied) as exc:
             return AssistantReply(f"I couldn't prepare that for sending: {exc} Nothing has been sent.", Intent.SEND_DRAFT, cid)
         proposal = ActionProposal(intent=Intent.SEND_DRAFT, timezone=self.timezone, status="proposed", approval_id=a.id)
@@ -889,7 +928,7 @@ class Assistant:
             f"I've prepared “{a.payload['message']['subject']}” to {n} recipient(s) for your approval. Nothing has been "
             f"sent. Review the complete message and approve it here: /approvals/{a.id}\n"
             "I can't approve or send emails from chat, so replying “yes” here won't send it.",
-            Intent.SEND_DRAFT, cid, proposal, data={"approval_id": a.id},
+            Intent.SEND_DRAFT, cid, proposal, data={"approval_id": a.id}, meta={"approval_ref": {"approval_id": a.id}},
         )  # fmt: skip
 
     async def _summarize(self, cid: str, content: str, title: str | None) -> AssistantReply:
@@ -907,6 +946,15 @@ class Assistant:
         )  # fmt: skip
         return AssistantReply(summary, Intent.SUMMARIZE_EMAIL, cid, proposal)
 
+
+
+_EMAIL_ACTIONS = (Intent.REPLY_EMAIL, Intent.REPLY_ALL_EMAIL, Intent.FORWARD_EMAIL)
+_REF_KEYS = ("draft_ref", "email_refs", "email_pending", "approval_ref")
+
+
+def _refs(meta: dict) -> dict:
+    """Conversation state kept with a reply: ids and the user's own words only, never email content."""
+    return {k: meta[k] for k in _REF_KEYS if isinstance(meta.get(k), dict)}
 
 
 def _duration(minutes: int) -> str:

@@ -48,12 +48,46 @@ from app.integrations.google.gmail_write import (
     WriteRejected,
     WriteUncertain,
 )
+from app.security import payloads as P
 from app.security.policy import ActionType
 from app.services.approvals import ExecutionFailed, Reconciled
+from app.services.errors import InvalidOperationError
+from app.services.gmail_drafts import FORWARD_MARKER
 
 logger = logging.getLogger(__name__)
 
 RECONCILE_MIN_AGE = timedelta(minutes=10)
+
+
+_REPLIES = (ActionType.EMAIL_REPLY.value, ActionType.EMAIL_REPLY_ALL.value)
+_THREADED_KINDS = frozenset({*_REPLIES, ActionType.EMAIL_FORWARD.value})
+
+
+def thread_problems(action: str, approved: dict[str, Any], parsed, draft_thread: str | None) -> list[str]:
+    """Phase 9.2: reply headers and thread placement the draft no longer matches (names only).
+    email.send: only that the draft isn't a reply (Phase 9.1 checks otherwise unchanged)."""
+    if action in _REPLIES:
+        out = []
+        if parsed.in_reply_to != approved.get("in_reply_to") or parsed.references != list(approved.get("references") or []):
+            out.append("reply headers")
+        if not draft_thread or draft_thread != approved.get("thread_id"):
+            out.append("thread")
+        return out
+    if action == ActionType.EMAIL_FORWARD.value:
+        out = []
+        if parsed.in_reply_to is not None or parsed.references:
+            out.append("reply headers")
+        if not draft_thread or draft_thread == (approved.get("original") or {}).get("thread_id"):
+            out.append("thread")
+        o = approved.get("original") or {}
+        body = parsed.body or ""
+        if FORWARD_MARKER not in body or f"Subject: {o.get('subject', '')}" not in body:
+            out.append("forwarded content")  # a forward must contain the email it says it forwards
+        return out
+    # A new email: a reply draft (In-Reply-To/References) is never sent as one with its headers dropped.
+    if parsed.in_reply_to is not None or parsed.references:
+        return ["reply headers"]
+    return []
 
 
 def differences(approved: dict[str, Any], parsed) -> list[str]:
@@ -73,8 +107,11 @@ def differences(approved: dict[str, Any], parsed) -> list[str]:
 
 class GmailSendExecutor:
     def __init__(self, connector: GoogleConnector, api: GmailWriteAPI, loop: asyncio.AbstractEventLoop,
-                 timeout: float = 120.0, clock=lambda: datetime.now(UTC)) -> None:  # fmt: skip
+                 timeout: float = 120.0, clock=lambda: datetime.now(UTC), drafts=None) -> None:  # fmt: skip
+        """`drafts` (DraftService) re-verifies the original of a reply or forward; without it only
+        new emails (email.send) can be sent."""
         self.connector, self.api, self.loop, self.timeout, self.clock = connector, api, loop, timeout, clock
+        self.drafts = drafts
 
     # The controller is synchronous (it runs in a worker thread); Google calls run on the app's loop.
     def _run(self, coro):
@@ -93,8 +130,10 @@ class GmailSendExecutor:
             raise
 
     def execute(self, row: ApprovalRequest, idempotency_key: str) -> dict[str, Any]:
-        if row.action_type != ActionType.EMAIL_SEND:
+        if row.action_type not in P.DRAFT_ACTIONS:
             raise ExecutionFailed("This executor only sends emails; nothing was sent.", public=True)
+        if row.action_type in _THREADED_KINDS and self.drafts is None:
+            raise ExecutionFailed("Replies and forwards can't be verified here; nothing was sent.", public=True)
         return self._run(self._send(row, idempotency_key))
 
     def reconcile(self, row: ApprovalRequest, idempotency_key: str, started_at: datetime | None = None) -> Reconciled:
@@ -110,26 +149,44 @@ class GmailSendExecutor:
         return acc
 
     async def _send(self, row: ApprovalRequest, key: str) -> dict[str, Any]:
-        msg = row.payload["message"]
+        msg, action = row.payload["message"], str(row.action_type)
         draft_id, message_id = msg.get("draft_id"), msg.get("message_id")
         if not draft_id or not message_id:
             raise ExecutionFailed("Only an approved Gmail draft can be sent; nothing was sent.", public=True)
+        threaded = action in _THREADED_KINDS
+        if threaded and not msg.get("original"):
+            raise ExecutionFailed("The approval doesn't identify the original email; nothing was sent.", public=True)
+        reply = action in _REPLIES
         if msg.get("attachments"):
             raise ExecutionFailed("Attachments aren't supported yet; nothing was sent.", public=True)
         # Steps 1-3: any problem means the send request is never made.
         try:
             acc = self._account(row)
             self.connector.require(acc, "gmail_write")
+            if threaded:  # the original must still be exactly what was approved, in this account and thread
+                try:
+                    await self.drafts.verify_original(acc.id, msg["original"])
+                except InvalidOperationError as exc:
+                    raise ExecutionFailed(f"{exc} Nothing was sent.", public=True) from None
+                if reply and msg.get("thread_id") != msg["original"]["thread_id"]:
+                    raise ExecutionFailed("The reply's thread doesn't match the original; nothing was sent.", public=True)
             current = await self.connector.call(acc, lambda t: self.api.get_draft(t, draft_id, "raw"))
-            diff = differences(msg, parse_raw(current["message"]["raw"]))
+            cm = current.get("message") or {}
+            parsed = parse_raw(cm.get("raw") or "")
+            diff = differences(msg, parsed) + thread_problems(action, msg, parsed, cm.get("threadId"))
             if diff:
                 raise ExecutionFailed(
                     f"The draft was changed after you approved it ({', '.join(diff)}); nothing was sent. "
                     "Review and approve it again.", public=True)  # fmt: skip
-            raw = build_raw(msg["from"], msg["to"], msg["cc"], msg["bcc"], msg["subject"], msg["body"], message_id)
-            await self.connector.call(acc, lambda t: self.api.update_draft(t, draft_id, raw))
-            check = parse_raw((await self.connector.call(acc, lambda t: self.api.get_draft(t, draft_id, "raw")))["message"]["raw"])
-            if differences(msg, check) or check.message_id != message_id:
+            raw = build_raw(msg["from"], msg["to"], msg["cc"], msg["bcc"], msg["subject"], msg["body"], message_id,
+                            in_reply_to=msg.get("in_reply_to") if reply else None,
+                            references=msg.get("references") or () if reply else ())  # fmt: skip
+            keep_thread = msg["thread_id"] if reply else None  # a reply must stay in its thread
+            await self.connector.call(acc, lambda t: self.api.update_draft(t, draft_id, raw, keep_thread))
+            after = (await self.connector.call(acc, lambda t: self.api.get_draft(t, draft_id, "raw")))["message"]
+            check = parse_raw(after.get("raw") or "")
+            if (differences(msg, check) or check.message_id != message_id
+                    or thread_problems(action, msg, check, after.get("threadId"))):  # fmt: skip
                 raise ExecutionFailed("The draft couldn't be prepared exactly as approved; nothing was sent.", public=True)
         except ExecutionFailed:
             raise
@@ -138,7 +195,7 @@ class GmailSendExecutor:
         except Exception as exc:  # noqa: BLE001 - before the send request: certainly not sent
             raise ExecutionFailed(f"Nothing was sent: the draft couldn't be checked ({type(exc).__name__}).", public=True) from None
         # Step 4: exactly one send request.
-        logger.info("Sending approved email %s (draft %s).", row.id, draft_id)
+        logger.info("Sending approved %s %s (draft %s).", action, row.id, draft_id)
         try:
             sent = await self.connector.call(acc, lambda t: self.api.send_draft(t, draft_id))
         except WriteUncertain:
@@ -150,7 +207,7 @@ class GmailSendExecutor:
             raise ExecutionFailed(f"Gmail did not send the email ({type(exc).__name__}).", public=True) from None
         return {"simulated": False, "external_call_made": True, "gmail_message_id": str(sent.get("id") or "")[:128],
                 "thread_id": str(sent.get("threadId") or "")[:128], "message_id_header": message_id,
-                "draft_id": draft_id, "idempotency_key": key}  # fmt: skip
+                "draft_id": draft_id, "idempotency_key": key, "action": action}  # fmt: skip
 
     # ------------------------------------------------------------------ reconcile
 

@@ -372,10 +372,13 @@ def test_only_reads_reach_google_and_no_write_routes(client, google):
     no_writes(google)
     gmail_routes = {(m, p) for p, ops in client.get("/openapi.json").json()["paths"].items() if p.startswith("/api/gmail")
                     for m in ops}  # fmt: skip
-    # Phase 9.1: exactly two non-GET Gmail routes, and neither sends: one creates a draft, the other
-    # only prepares an approval. There is no route that calls Gmail's send.
+    # Phase 9.1/9.2: exactly these non-GET Gmail routes, and none sends: four create drafts, one only
+    # prepares an approval. There is no route that calls Gmail's send.
     assert gmail_routes and {(m, p) for m, p in gmail_routes if m != "get"} == {
-        ("post", "/api/gmail/{account}/drafts"), ("post", "/api/gmail/{account}/drafts/{draft_id}/send")}
+        ("post", "/api/gmail/{account}/drafts"), ("post", "/api/gmail/{account}/drafts/{draft_id}/send"),
+        ("post", "/api/gmail/{account}/messages/{message_id}/reply"),
+        ("post", "/api/gmail/{account}/messages/{message_id}/reply-all"),
+        ("post", "/api/gmail/{account}/messages/{message_id}/forward")}
 
 
 def test_gmail_service_has_no_write_methods():
@@ -485,7 +488,7 @@ def test_chat_briefing_and_waiting(client, google):
 
 
 @pytest.mark.parametrize("msg", [
-    "Send an email to the client", "Forward this message to my manager", "Archive all newsletters",
+    "Send an email to the client", "Archive all newsletters",
     "Mark these emails as read", "Delete the email from Ana", "Unsubscribe me from this newsletter",
 ])  # fmt: skip
 def test_chat_mailbox_changes_refused_in_code(client, google, msg):
@@ -494,6 +497,15 @@ def test_chat_mailbox_changes_refused_in_code(client, google, msg):
     out = chat(client, msg)
     assert out["intent"] == "modify_email" and "nothing was changed" in out["reply"]
     assert google.requests == before
+
+
+def test_chat_forward_without_write_access_changes_nothing(client, google):
+    """Phase 9.2: forwarding is a draft + approval, never a direct change; read-only access changes nothing."""
+    connect_both(client, google)
+    before = list(google.requests)
+    out = chat(client, "Forward this message to my manager")
+    assert out["intent"] == "forward_email" and "sent" not in out["reply"].lower().replace("nothing was sent", "")
+    assert google.writes() == [] and [r for r in google.requests if r not in before and r[0] != "GET"] == []
 
 
 def test_chat_model_cannot_route_to_an_email_write(env, google, clock, tokens):

@@ -122,9 +122,12 @@ def create_app(
         gmail_write = GmailWriteAPI(google_http)
         app.state.drafts = DraftService(google, gmail_write, services.approvals, settings.gmail_send_enabled)
         if settings.gmail_send_enabled:
-            services.approvals.install_executor(ActionType.EMAIL_SEND, GmailSendExecutor(
-                google, gmail_write, asyncio.get_running_loop(), timeout=4 * settings.google_http_timeout_seconds + 30,
-                clock=lambda: app_clock().astimezone(UTC)))  # fmt: skip
+            # One executor (one send path) for new emails, replies, reply-all and forwards (Phase 9.2).
+            sender = GmailSendExecutor(google, gmail_write, asyncio.get_running_loop(),
+                                       timeout=6 * settings.google_http_timeout_seconds + 30,
+                                       clock=lambda: app_clock().astimezone(UTC), drafts=app.state.drafts)  # fmt: skip
+            for action in (ActionType.EMAIL_SEND, ActionType.EMAIL_REPLY, ActionType.EMAIL_REPLY_ALL, ActionType.EMAIL_FORWARD):
+                services.approvals.install_executor(action, sender)
         sweeper = asyncio.create_task(_sweep_forever(services.approvals, settings.approval_sweep_seconds))
         if run_scheduler:
             sched = ReminderScheduler(

@@ -136,6 +136,10 @@ class EmailReply(_Mail):
     thread_id: str = Field(pattern=_GOOGLE_ID.pattern)
     in_reply_to: str = Field(max_length=998)  # header value: the original's Message-ID
     references: list[str] = Field(min_length=1, max_length=100)
+    # Who the reply is addressed to (Phase 9.2), as ALIS determined it from Gmail's headers; shown
+    # on the review page and bound like everything else.
+    reply_target: Literal["sender", "reply_to", "list", "own_recipients"] | None = None
+    via_list: bool = False
 
     _r = field_validator("in_reply_to")(_msgid)
 

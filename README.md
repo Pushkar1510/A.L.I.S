@@ -873,13 +873,16 @@ actions are marked `reversible: false`, because no genuine safe reversal exists 
 ### What is implemented, and what is reserved
 
 - **Implemented:** the registry, approvals with payload binding, expiry, concurrency protection,
-  the audit trail, the review page and API, local deletions through approvals, and (Phase 9.1)
-  Gmail drafts and sending approved drafts. See [Gmail drafts and sending](#gmail-drafts-and-sending-phase-91).
-- **Real only when switched on:** sending an approved Gmail draft, if `ALIS_GMAIL_SEND_ENABLED=true`
-  and the account has the `gmail_write` permission. Otherwise sending is simulated.
-- **Simulated:** reply, forward, every calendar change and external delete. They return
+  the audit trail, the review page and API, local deletions through approvals, (Phase 9.1) Gmail
+  drafts and sending approved drafts, and (Phase 9.2) replies, reply-all and forwards of one email.
+  See [Gmail drafts and sending](#gmail-drafts-and-sending-phase-91) and
+  [replies and forwards](#gmail-replies-reply-all-and-forwards-phase-92).
+- **Real only when switched on:** sending an approved Gmail draft (new email, reply, reply-all or
+  forward), if `ALIS_GMAIL_SEND_ENABLED=true` and the account has the `gmail_write` permission.
+  Otherwise sending is simulated.
+- **Simulated:** every calendar change and external delete. They return
   `"simulated": true, "external_call_made": false` and make no network call.
-- **Not yet supported:** Calendar writes, replies and forwards, attachments, HTML email, and
+- **Not yet supported:** Calendar writes, attachments, HTML email, bulk or automatic email, and
   personal accounts.
 
 ### Testing approvals
@@ -893,7 +896,7 @@ Google API, and each test checks that no write request was made.
 ## Gmail drafts and sending (Phase 9.1)
 
 ALIS can create Gmail drafts and send a draft **after you approve that exact message**. Nothing is
-ever sent automatically, in bulk, or from chat.
+ever sent automatically, in bulk, or from chat. Replies, reply-all and forwards are in the next section.
 
 ### Permission
 
@@ -955,6 +958,112 @@ ALIS. The only code that can call Gmail's send is the approval controller's exec
   the draft still exists, unsent, at least 10 minutes after the attempt began; otherwise it stays
   unknown, and you decide with *It happened* / *It did not happen* after checking Sent yourself.
 
+## Gmail replies, reply-all and forwards (Phase 9.2)
+
+ALIS can prepare a **reply**, a **reply-all** or a **forward** of one email, as a Gmail draft plus an
+approval. These go through the same approval controller, executor and protections as a new email:
+nothing is sent until you approve the exact message and then run it, as two separate steps.
+
+### Permissions: read-only vs compose
+
+| Permission | Google scope | What ALIS can do with it |
+|---|---|---|
+| `gmail` (read-only Gmail) | `gmail.readonly` | Read and search mail, briefings, find the email to answer |
+| `gmail_write` (drafts and approved sending) | `gmail.compose` | Create and update drafts in your Drafts folder; send a draft only through an approved request |
+
+Replies and forwards need **both**: read-only Gmail to fetch the original, compose for the draft. No
+other scope is used (no `gmail.modify`, `mail.google.com` or Calendar write scopes). Connect them as
+described above (`...connect?label=work&permissions=gmail` then `...&permissions=gmail_write`) and
+check with `GET /api/gmail/work/write-status`. To stop drafting and sending, disconnect only the
+compose permission: `POST /api/accounts/work/permissions/gmail_write/disconnect` (reading keeps
+working). **Sending stays off by default** (`ALIS_GMAIL_SEND_ENABLED=false`): approved requests are then
+*simulated* and nothing reaches Gmail's send.
+
+### Preparing a message
+
+| Kind | Chat (examples; variations work) | API |
+|---|---|---|
+| New email | "Draft an email to ana@corp.example about the quote", then "send this email" | `POST /api/gmail/work/drafts`, then `POST .../drafts/{id}/send` |
+| Reply | "Reply to this email saying I'll send the report tomorrow", "Draft a response to Rahul's email", "Tell them I'll review it" | `POST /api/gmail/work/messages/{message_id}/reply` `{"body": "...", "expected_thread_id"?, "quote"?, "list_choice"?}` |
+| Reply all | "Reply all and say the time works for me", "Respond to everyone that I'll join" | `POST .../messages/{message_id}/reply-all` (same body) |
+| Forward | "Forward this to lee@corp.example with the note: please handle", "Forward this email to my manager" | `POST .../messages/{message_id}/forward` `{"to": [...], "cc"?, "bcc"?, "intro"?}` |
+
+Then, for the API: `POST /api/gmail/work/drafts/{draft_id}/send` with
+`{"action": "email.reply" | "email.reply_all" | "email.forward", "original_message_id": "..."}`.
+Chat prepares the draft and the approval in one go and gives you the review link.
+
+How ALIS decides (in code, never by the model):
+
+- **Which email**: "this email" means the one in ALIS's last email answer (the latest message of a
+  conversation it showed you). A named sender ("Rahul's email") triggers a fresh Gmail search. Several
+  matches give you a numbered choice; none, or a view with no single email (a briefing, an empty
+  search), makes ALIS ask. A choice is valid only for your very next message. Message and thread ids
+  come only from Gmail.
+- **Recipients**: a reply goes to Reply-To, otherwise From (replying to your own email goes to its
+  recipients). Reply-all adds the original To and Cc, removes your own address, removes duplicates
+  (ignoring case and display names) and never copies Bcc. A mailing-list email whose replies aren't
+  directed to the list makes ALIS ask: "the list" or "just the sender". A forward goes only to
+  addresses you typed, or to a role you configured in `ALIS_EMAIL_ALIASES` (e.g. `{"manager":
+  "boss@corp.example"}`); otherwise ALIS asks. "Reply" never becomes reply-all.
+- **Wording**: the model turns *your* words into the email body. The original is given to it as
+  untrusted content; it can't change recipients, the kind of message, or anything else. If you didn't
+  say what to write, ALIS asks. If the model fails, your words are used as they are.
+- **Threading**: replies carry `In-Reply-To` and `References` from the original and are created in its
+  Gmail thread; forwards start a new thread with no reply headers, and include the original's From,
+  Date, Subject, To, Cc and full text below your introduction.
+- **Checks**: the original is fetched again from your mailbox before drafting, every draft is read
+  back and compared field by field, and preparing the approval re-checks that the draft is exactly that
+  kind of message for that original and that the original hasn't changed since the draft was created.
+
+### Reviewing, approving and running
+
+Open the link (`/approvals/{id}`). The page shows the kind (New email / Reply / Reply all / Forward),
+the original's sender, subject, date, Gmail id, Message-ID and conversation, who a reply is addressed
+to (sender, Reply-To or mailing list), every To, Cc and **Bcc**, the subject, and the complete body,
+split into what you wrote and what is quoted or forwarded (the parts together are exactly what is
+sent). Email content is shown as inert text.
+
+1. **Approve exactly this** (the page sends the payload hash it shows). Nothing is sent yet.
+2. **Run it now**: the executor re-checks the original in your mailbox, the draft's recipients,
+   subject, body, thread and reply headers against the approval, rewrites the draft with the approved
+   content and Message-ID, and calls Gmail's `drafts.send` once. Any difference stops it before
+   sending.
+
+Chat never approves or runs anything: "yes", "approved", "looks good" or "send it" only get you the
+link again. Ask "did it send?" in chat, or `GET /api/gmail/work/sends/{approval_id}`, for the recorded
+state:
+
+- `pending` / `approved`: not sent. `rejected` / `cancelled`: not sent.
+- `expired` (15 minutes): not sent; prepare it again.
+- `executed`: with sending off, *simulated* (nothing sent); with sending on, Gmail accepted it.
+- `failed`: not sent; the reason is shown (e.g. the draft or the original changed).
+- `outcome_unknown`: Gmail may have sent it. It is **never retried**. Check your Sent folder, or
+  `POST /api/approvals/{id}/reconcile` (looks for the approval's Message-ID in Sent), then record what
+  happened with *It happened* / *It did not happen* on the page.
+
+To check yourself whether something was sent, search Gmail for `rfc822msgid:alis.send.<approval id>`
+(the approval's Message-ID is on its review page) or look in Sent.
+
+### Not supported
+
+Attachments (a forward of an email with attachments is refused, never sent without them), HTML
+(messages are plain text), forwarding emails longer than 20,000 characters (refused, not cut),
+bulk or automatic replies and forwards, auto-responders, personal accounts, and Calendar changes.
+
+### Future controlled live-send test (not yet performed)
+
+Real sending has only been tested against a fake Gmail. Before relying on it, run this once, by hand:
+
+1. Set `ALIS_GMAIL_SEND_ENABLED=true` in `.env` and restart ALIS.
+2. `GET /api/gmail/work/write-status`: confirm the account address and `sending_enabled: true`.
+3. Prepare a message addressed **only to your own address** (a new email, then a reply to it).
+4. Open the review page; check every field and the complete body.
+5. Approve, then run it.
+6. Check Gmail's Sent folder (`rfc822msgid:alis.send.<approval id>`) and the audit
+   (`GET /api/approvals/audit?approval_id=<id>`).
+7. Try to run it again (must be refused), and try `POST /api/approvals/{id}/reconcile` (must report it
+   happened). Then set `ALIS_GMAIL_SEND_ENABLED=false` again and restart.
+
 ## Model benchmark
 
 See [benchmarks/REPORT.md](benchmarks/REPORT.md). `qwen3.5:4b` was selected for reliability,
@@ -977,8 +1086,9 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
   such as "deck" for "presentation" aren't understood, so ALIS asks instead.
 - **Recurring tasks and reminders aren't supported.** "Snooze until 3 PM" isn't understood.
   Give a duration instead.
-- **External actions are simulated only.** Approving an email or calendar action records it
-  and returns a simulated result; nothing reaches Google. Chat can't prepare those approvals yet.
+- **Calendar actions are simulated only**, and so are email sends unless `ALIS_GMAIL_SEND_ENABLED=true`:
+  approving records the request and returns a simulated result; nothing reaches Google. Real sending
+  has not yet been tested against a real mailbox (see the controlled live-send test above).
 - **Approval is local-only, with no login.** Browsers are kept out by the request guard (see
   [Local API protection](#local-api-protection)), but any local process running as you can call
   the API, and can read the approval key.
@@ -987,12 +1097,17 @@ structured-output accuracy and memory use on a 15 GB, CPU-only laptop.
 - **History context for ordinary chat** is the last 10 messages, with no summarisation.
 - **Gmail is work-account only.** Without the optional `gmail_write` permission it's read-only.
   With it, ALIS creates plain-text drafts and sends a draft only after you approve it (and only
-  if `ALIS_GMAIL_SEND_ENABLED=true`); it never changes labels, deletes, replies or forwards, and
-  can't send attachments or HTML. Exactly-once delivery can't be guaranteed (see the Gmail drafts
+  if `ALIS_GMAIL_SEND_ENABLED=true`). Replies, reply-all and forwards of one email at a time work the
+  same way (Phase 9.2). It never changes labels or deletes, and can't send attachments or HTML. Exactly-once delivery can't be guaranteed (see the Gmail drafts
   section). Categories, deadlines and action items are rule-based, so
   implicit requests, sarcasm or non-English mail may be missed (they fall back to FYI). The
   briefing examines up to `ALIS_GMAIL_BRIEFING_SCAN` unread messages, and "waiting for response"
   looks back `ALIS_GMAIL_WAITING_DAYS` days.
+- **Replies and forwards are understood from fixed patterns.** Unusual phrasing may not be recognised
+  (ALIS then answers normally or asks; it never acts on a guess). A named sender is found by Gmail's
+  sender search, offering at most 5 choices. Mailing lists are recognised only by the standard
+  `List-Id`/`List-Post` headers. Reply approvals made before the reply target was recorded show "Not
+  recorded … not verified" on the review page.
 - **People named by role** ("my manager") need `ALIS_EMAIL_ALIASES`. A thread search with
   "with Rahul" matches messages *from* Rahul.
 - **Removing only Gmail at Google isn't possible.** Google revokes an app's permissions together;

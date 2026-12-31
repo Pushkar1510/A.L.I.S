@@ -9,7 +9,11 @@ import pytest
 
 from app.integrations.google.gmail_mime import parse_raw
 from app.services.errors import InvalidOperationError
-from app.services.gmail_drafts import FORWARD_MARKER, DraftCheckFailed, NeedsClarification
+from app.services.gmail_drafts import (
+    FORWARD_MARKER,
+    DraftCheckFailed,
+    NeedsClarification,
+)
 
 from .fake_google import gmail_message
 from .test_gmail_integration import clock, connect_both, env, google, tokens  # noqa: F401

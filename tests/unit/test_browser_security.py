@@ -61,7 +61,7 @@ def fixtures(c):
     op = c.get("/api/operations").json()[0]["id"]
     a = propose(c)
     return {"task_id": tid, "reminder_id": rid, "operation_id": op, "approval_id": a["id"], "selector": "work",
-            "permission": "gmail", "account": "work", "draft_id": "d1"}  # fmt: skip
+            "permission": "gmail", "account": "work", "draft_id": "d1", "message_id": "m1"}  # fmt: skip
 
 
 def state_changing_routes(app):
@@ -79,13 +79,17 @@ def test_route_inventory_is_complete(work):
     routes = state_changing_routes(work.app)
     # Every state-changing route the app exposes (the guard covers them all; this lists them so a
     # new one is noticed in review).
-    assert len(routes) == 28, routes  # 8.2: +resolve, +reconcile; 9.1: +create draft, +propose send;  # update deliberately when a state-changing route is added
+    assert len(routes) == 31, routes  # 8.2: +resolve, +reconcile; 9.1: +create draft, +propose send; 9.2: +reply, +reply-all, +forward;  # update deliberately when a state-changing route is added
     for must in [("POST", "/api/chat"), ("POST", "/api/undo"), ("POST", "/api/operations/{operation_id}/undo"),
                  ("POST", "/api/tasks/{task_id}/complete"), ("POST", "/api/tasks/{task_id}/cancel"),
                  ("DELETE", "/api/tasks/{task_id}"), ("POST", "/api/reminders/{reminder_id}/dismiss"),
                  ("POST", "/api/accounts/{selector}/disconnect"), ("DELETE", "/api/accounts/{selector}"),
                  ("POST", "/api/accounts/{selector}/permissions/{permission}/disconnect"),
-                 ("POST", "/api/accounts/google/connect"), ("POST", "/api/approvals/{approval_id}/execute")]:  # fmt: skip
+                 ("POST", "/api/accounts/google/connect"), ("POST", "/api/approvals/{approval_id}/execute"),
+                 ("POST", "/api/gmail/{account}/messages/{message_id}/reply"),
+                 ("POST", "/api/gmail/{account}/messages/{message_id}/reply-all"),
+                 ("POST", "/api/gmail/{account}/messages/{message_id}/forward"),
+                 ("POST", "/api/gmail/{account}/drafts/{draft_id}/send")]:  # fmt: skip
         assert must in routes
 
 

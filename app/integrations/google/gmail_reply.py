@@ -71,6 +71,9 @@ class Recipients:
     to: list[str]
     cc: list[str]
     via_list: bool = False  # the reply goes to the mailing list
+    # Who the primary recipient is: the From address, the Reply-To address, the mailing list, or
+    # (answering your own sent email) its original recipients. Shown on the review page.
+    target: str = "sender"
     removed_own: list[str] = field(default_factory=list)  # the user's own addresses that were left out
 
 
@@ -88,27 +91,29 @@ def reply_recipients(headers: dict[str, str], own: set[str] | list[str], mode: M
     lst = list_address(headers)
     via_list = False
 
+    target = "reply_to" if reply_to else "sender"
     if sender and sender[0] in mine:  # answering something the user sent: go back to its recipients
         primary = [a for a in (reply_to or orig_to) if a not in mine]
+        target = "reply_to" if reply_to else "own_recipients"
     elif is_mailing_list(headers):
         to_list = bool(lst and lst in reply_to)
         if list_choice == "list":
             if not lst:
                 raise ReplyError("This list message doesn't say how to post to the list; tell me the address to reply to.")
-            primary, via_list = [lst], True
+            primary, via_list, target = [lst], True, "list"
         elif list_choice == "sender":
-            primary = [a for a in sender if a != lst]
+            primary, target = [a for a in sender if a != lst], "sender"
             if not primary:
                 raise ReplyError("The original sender's address isn't available; tell me who to reply to.")
         elif to_list:  # the list asks for replies to come to it (Reply-To: list)
-            primary, via_list = list(reply_to), True
+            primary, via_list, target = list(reply_to), True, "list"
         elif reply_to:
             primary = list(reply_to)
         elif mode == "reply":
             raise AmbiguousRecipients("This came from a mailing list. Should the reply go only to the sender, or to the list?",
                                       {"sender": sender, "list": [lst] if lst else []})  # fmt: skip
         else:
-            primary = list(sender)
+            primary, target = list(sender), "sender"
     else:
         primary = list(reply_to or sender)
 
@@ -125,7 +130,7 @@ def reply_recipients(headers: dict[str, str], own: set[str] | list[str], mode: M
             to, cc = cc, []
         else:
             raise ReplyError("There's nobody to reply to other than you; tell me who should get the reply.")
-    return Recipients(to=to, cc=cc, via_list=via_list, removed_own=removed)
+    return Recipients(to=to, cc=cc, via_list=via_list, target=target, removed_own=removed)
 
 
 def _unique(items) -> list[str]:

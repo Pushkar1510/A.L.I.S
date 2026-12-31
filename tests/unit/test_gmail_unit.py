@@ -472,9 +472,10 @@ def test_email_questions_are_queries(text):
 
 
 @pytest.mark.parametrize("text", [
-    "Send an email to the client", "Forward this message to my manager", "Archive all newsletters",
+    "Send an email to the client", "Archive all newsletters",
     "Mark these emails as read", "Delete the email from Ana", "Unsubscribe me from this newsletter",
     "Move the email from Ana to the Projects label", "Trash the spam emails", "Create a Gmail filter for invoices",
+    "Set up email forwarding to my phone", "Change my Gmail forwarding settings",
 ])  # fmt: skip
 def test_mailbox_changes_are_modify_email(text):
     assert rule_intent(text) == Intent.MODIFY_EMAIL
@@ -483,7 +484,8 @@ def test_mailbox_changes_are_modify_email(text):
 @pytest.mark.parametrize("text, intent", [
     ("Can you summarise this email thread?", Intent.SUMMARIZE_EMAIL),
     ("Draft an email to Rahul about the report", Intent.DRAFT_EMAIL),
-    ("Reply to the email from Ana", Intent.DRAFT_EMAIL),
+    ("Reply to the email from Ana", Intent.REPLY_EMAIL),  # Phase 9.2: a reply draft + approval, never sent from chat
+    ("Forward this message to my manager", Intent.FORWARD_EMAIL),  # Phase 9.2 (was refused while read-only)
     ("Remind me to reply to the email from Ana tomorrow", Intent.CREATE_REMINDER),
     ("Add a task to send the invoice email", Intent.CREATE_TASK),
     ("show my tasks", Intent.LIST_TASKS),

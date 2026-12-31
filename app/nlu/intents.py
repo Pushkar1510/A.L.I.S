@@ -39,6 +39,9 @@ class Intent(StrEnum):
     # an approval (chat can never approve or send).
     SHOW_DRAFT = "show_draft"
     SEND_DRAFT = "send_draft"
+    REPLY_EMAIL = "reply_email"  # Phase 9.2
+    REPLY_ALL_EMAIL = "reply_all_email"
+    FORWARD_EMAIL = "forward_email"
 
 
 # Intents that change stored data.
@@ -51,6 +54,9 @@ MUTATING_INTENTS = {
 _S = r"[^.?!\n]*"  # stay within a sentence
 _TASK = r"(?:task|to-?do|item)"
 _REM = r"reminders?"
+
+_NOT_QUESTION = (r"^(?!\s*(?:do|did|does|should|must|have|has|who|which|what|when|any|is|are|was|were)\b)"
+                 r"(?!.*\b(?:needs?\s+(?:a\s+|my\s+)?(?:reply|response|answer)|waiting\s+(?:on|for))\b)")
 
 # Ordered by priority: the first matching rule wins.
 _RULES: list[tuple[Intent, re.Pattern[str]]] = [
@@ -73,6 +79,20 @@ _RULES: list[tuple[Intent, re.Pattern[str]]] = [
     (Intent.SHOW_DRAFT, re.compile(
         r"^\s*(?:please\s+)?(?:show|view|see|open|display|read)\s+(?:me\s+)?(?:the|that|my|this)\s+(?:e-?mail\s+)?draft\b[^.?!\n]*[.?!]?\s*$",
         re.I)),
+    # Phase 9.2: answering or forwarding one email (a draft + an approval; never sent from chat).
+    # Not questions about replies ("do I need to reply?", "who is waiting for a response?").
+    (Intent.REPLY_ALL_EMAIL, re.compile(
+        _NOT_QUESTION + r"(?!.*\breply\s+to\s+all\s+(?:of\s+)?(?:my|the|these|those|unread|e-?mails|messages)\b)(?:.*?)"
+        r"\b(?:reply(?:[\s-]+to)?[\s-]+(?:all|every(?:one|body))|respond\s+to\s+(?:all|every(?:one|body))"
+        r"|answer\s+(?:all|every(?:one|body))|reply\s+all)\b", re.I)),
+    (Intent.FORWARD_EMAIL, re.compile(
+        _NOT_QUESTION + r"(?!.*\b(?:settings?|filters?|rules?|auto-?forward(?:ing)?|forwarding)\b)(?:.*?)"
+        r"(?:\b(?:forward|fwd)\b|\bsend\s+(?:this|that|the)\s+(?:conversation|thread)\s+to\b"
+        r"|\bpass\s+(?:this|that|it)\s+(?:on|along)\s+to\b)", re.I)),
+    (Intent.REPLY_EMAIL, re.compile(
+        _NOT_QUESTION + r"(?:.*?)(?:\b(?:reply|respond|write\s+back|answer)\b(?!\s+all\b)\s+(?:to|saying|that|and|with|back|telling)\b"
+        r"|\b(?:draft|write|prepare|send)\s+(?:a\s+|an\s+|the\s+)?(?:reply|response|answer)\b"
+        r"|^\s*(?:please\s+)?tell\s+(?!me\b|us\b)(?:them|him|her|[a-z][\w'-]+)\s+(?:that\b|i\b|i'|we\b|we'|it\b))", re.I)),
     # Changing the mailbox: always refused (read-only). Not when it's about a task/reminder/draft.
     (Intent.MODIFY_EMAIL, re.compile(
         r"^(?!.*\b(?:tasks?|to-?dos?|reminders?|draft|drafting|compose|write)\b)(?:.*?)"

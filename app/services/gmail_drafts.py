@@ -58,7 +58,7 @@ from app.integrations.google.gmail_reply import (
     reply_subject,
     thread_headers,
 )
-from app.integrations.google.gmail_write import GmailWriteAPI, safe_id
+from app.integrations.google.gmail_write import DraftNotFound, GmailWriteAPI, safe_id
 from app.security import payloads as P
 from app.security.policy import ActionType
 from app.services.approvals import ApprovalController, ApprovalOut
@@ -101,6 +101,50 @@ class DraftView(BaseModel):
     references: list[str] = Field(default_factory=list)
     removed_own: list[str] = Field(default_factory=list)  # your own addresses left out of a reply-all
     via_list: bool = False
+
+
+_GID = r"^[A-Za-z0-9_-]{1,128}$"
+
+
+class ReplyIn(BaseModel):
+    """A reply or reply-all. Recipients, subject, thread and headers are never accepted from the
+    caller: they come from the original as Gmail returns it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body: str = Field(min_length=1, max_length=100_000)
+    expected_thread_id: str | None = Field(default=None, pattern=_GID)  # checked, never trusted
+    quote: bool = False
+    list_choice: Literal["sender", "list"] | None = None  # only when ALIS asked (mailing list)
+
+
+class ForwardIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to: list[str] = Field(min_length=1, max_length=100)  # explicit: never inferred from the original
+    cc: list[str] = Field(default_factory=list, max_length=100)
+    bcc: list[str] = Field(default_factory=list, max_length=100)
+    intro: str = Field(default="", max_length=20_000)
+    expected_thread_id: str | None = Field(default=None, pattern=_GID)
+
+
+class SendIn(BaseModel):
+    """What sending a draft means. Without a body: a new email (Phase 9.1)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["email.send", "email.reply", "email.reply_all", "email.forward"] = "email.send"
+    original_message_id: str | None = Field(default=None, pattern=_GID)  # required for reply/reply-all/forward
+
+
+class SendProposal(ApprovalOut):
+    """The approval to send a draft, plus a plain summary. Nothing has been sent."""
+
+    draft_id: str
+    original: dict[str, Any] | None = None
+    recipients: dict[str, list[str]]
+    approval_required: bool
+    sent: bool = False
 
 
 class NeedsClarification(InvalidOperationError):
@@ -169,10 +213,13 @@ class DraftService:
         if not (acc.permissions.get("gmail_write") or acc.permissions.get("gmail")):
             self.connector.require(acc, "gmail_write")
         d = await self.connector.call(acc, lambda t: self.api.get_draft(t, safe_id(draft_id), "raw"))
-        p = parse_raw((d.get("message") or {}).get("raw") or "")
-        return self._view(acc, d.get("id"), (d.get("message") or {}).get("id"), {
+        m = d.get("message") or {}
+        p = parse_raw(m.get("raw") or "")
+        view = self._view(acc, d.get("id"), m.get("id"), {
             "sender": p.sender, "to": p.to, "cc": p.cc, "bcc": p.bcc, "subject": p.subject, "body": p.body,
             "has_html": p.has_html, "attachments": p.attachments})  # fmt: skip
+        return view.model_copy(update={"thread_id": m.get("threadId"), "in_reply_to": p.in_reply_to,
+                                       "references": p.references})  # fmt: skip
 
     def _view(self, acc, draft_id, message_id, f: dict[str, Any]) -> DraftView:
         attachments, has_html, body = list(f.get("attachments") or []), bool(f.get("has_html")), f.get("body")
@@ -203,6 +250,9 @@ class DraftService:
                 return existing  # already prepared for exactly this content
         if not view.sendable:
             raise InvalidOperationError(view.note)
+        if view.in_reply_to or view.references:  # never silently turn a reply into a new email
+            raise InvalidOperationError("This draft is a reply; prepare it with action email.reply or email.reply_all "
+                                        "and the original message id.")  # fmt: skip
         acc = self.connector.accounts.get(selector)
         if view.sender and acc.email and view.sender != acc.email.lower():
             raise InvalidOperationError("This draft is from a different address than the account; ALIS can't send it.")
@@ -346,7 +396,9 @@ class DraftService:
                             in_reply_to=intended.get("in_reply_to"), references=intended.get("references") or ())  # fmt: skip
             d = await self.connector.call(acc, lambda t: self.api.create_draft(t, raw, thread_id))
             draft_id = str(d.get("id") or "")
-            rec.details = {"draft_id": draft_id[:128], "recipients": n, "kind": kind, "sent": False}
+            rec.details = {"draft_id": draft_id[:128], "recipients": n, "kind": kind, "sent": False,
+                           "original": intended["original"]["gmail_id"],
+                           "original_sha256": _origin_digest(intended["original"])}  # identity only, no content
         logger.info("Created Gmail %s draft for %s account (%d recipient(s)); nothing sent.", kind, acc.label, n)
         back = await self.connector.call(acc, lambda t: self.api.get_draft(t, safe_id(draft_id), "raw"))
         msg = back.get("message") or {}
@@ -379,5 +431,103 @@ class DraftService:
                                        "in_reply_to": p.in_reply_to, "references": p.references})  # fmt: skip
 
 
+
+    # ---------- Phase 9.2: proposing a reply, reply-all or forward
+
+    async def propose_threaded(self, selector: str, draft_id: str, action: ActionType, original_message_id: str,
+                               conversation_id: str | None = None) -> ApprovalOut:  # fmt: skip
+        """Prepare (not perform) sending a reply/reply-all/forward draft. The draft and the original are
+        both read again from Gmail, and the draft must be exactly that kind of message for that original."""
+        if action not in (ActionType.EMAIL_REPLY, ActionType.EMAIL_REPLY_ALL, ActionType.EMAIL_FORWARD):
+            raise InvalidOperationError("Unknown kind of email.")
+        acc = self.connector.accounts.get(selector)
+        self.connector.require(acc, "gmail_write")
+        if not acc.email:
+            raise InvalidOperationError("The account's address is unknown; reconnect it first.")
+        try:
+            d = await self.connector.call(acc, lambda t: self.api.get_draft(t, safe_id(draft_id), "raw"))
+        except DraftNotFound:
+            raise InvalidOperationError("That draft doesn't exist any more (deleted, or already sent).") from None
+        dm = d.get("message") or {}
+        p = parse_raw(dm.get("raw") or "")
+        thread = str(dm.get("threadId") or "")
+        if p.attachments or p.body is None:
+            raise InvalidOperationError("This draft has attachments or no plain-text part; ALIS can't send it.")
+        if p.sender != acc.email.lower():
+            raise InvalidOperationError("This draft is from a different address than the account; ALIS can't send it.")
+        reply = action != ActionType.EMAIL_FORWARD
+        kind = {ActionType.EMAIL_REPLY: "reply", ActionType.EMAIL_REPLY_ALL: "reply_all", ActionType.EMAIL_FORWARD: "forward"}[action]
+        origin = self.approvals.draft_origin(acc.id, str(d.get("id") or ""))
+        if not origin or origin.get("kind") != kind or origin.get("original") != original_message_id:
+            raise InvalidOperationError(f"This draft wasn't prepared by ALIS as a {kind.replace('_', '-')} to that email. "
+                                        "Nothing was prepared; create it again.")  # fmt: skip
+        m, h, original = await self._original(acc, original_message_id, thread if reply else None)
+        if origin.get("original_sha256") != _origin_digest(original):
+            raise InvalidOperationError("The original email changed after this draft was prepared (its sender, subject, "
+                                        "date, Message-ID or conversation). Nothing was prepared; create it again.")  # fmt: skip
+        problems: list[str] = []
+        payload: dict[str, Any] = {"to": p.to, "cc": p.cc, "bcc": p.bcc, "subject": p.subject, "body": p.body,
+                                   "draft_id": str(d.get("id") or ""), "original": original}  # fmt: skip
+        if reply:
+            th = thread_headers(m.id, m.thread_id, h, thread)
+            if p.in_reply_to != th.in_reply_to or p.references != th.references:
+                problems.append("its reply headers don't answer that email")
+            if p.subject != reply_subject(original["subject"]):
+                problems.append("its subject isn't the reply subject")
+            mode: Literal["reply", "reply_all"] = "reply" if action == ActionType.EMAIL_REPLY else "reply_all"
+            try:
+                options = [reply_recipients(h, {acc.email.lower()}, mode)]
+            except AmbiguousRecipients:  # either choice is a legitimate reply to a list message
+                options = [reply_recipients(h, {acc.email.lower()}, mode, c) for c in ("sender", "list")
+                           if c == "sender" or h.get("list-post")]  # fmt: skip
+            except ReplyError as exc:
+                raise InvalidOperationError(str(exc)) from None
+            match = next((o for o in options if sorted(o.to) == sorted(p.to) and sorted(o.cc) == sorted(p.cc)), None)
+            if match is None:
+                problems.append("its To/Cc aren't the " + ("reply" if mode == "reply" else "reply-all")
+                                + " recipients of that email")  # fmt: skip
+            payload |= {"thread_id": th.thread_id, "in_reply_to": th.in_reply_to, "references": th.references,
+                        "reply_target": match.target if match else None, "via_list": bool(match and match.via_list)}
+        else:
+            if p.in_reply_to is not None or p.references:
+                problems.append("it has reply headers")
+            if not thread or thread == original["thread_id"]:
+                problems.append("it is in the original conversation")
+            if p.subject != forward_subject(original["subject"]):
+                problems.append("its subject isn't the forward subject")
+            if FORWARD_MARKER not in p.body or f"Subject: {original['subject']}" not in p.body:
+                problems.append("it doesn't contain that email as forwarded content")
+            if not p.to:
+                problems.append("it has no To address")
+        if problems:
+            raise InvalidOperationError("This draft doesn't match a " + {ActionType.EMAIL_REPLY: "reply",
+                ActionType.EMAIL_REPLY_ALL: "reply-all", ActionType.EMAIL_FORWARD: "forward"}[action]
+                + " to that email (" + "; ".join(problems) + "). Nothing was prepared; create it again.")  # fmt: skip
+        await self.verify_original(acc.id, original)
+        clean = self._validate(action, payload)
+        for existing in self.approvals.open_sends_for_draft(acc.id, clean["draft_id"]):
+            em = existing.payload.get("message") or {}
+            if existing.action_type == action.value and all(
+                    (sorted(em.get(k) or []) == sorted(clean[k])) for k in ("to", "cc", "bcc")) and all(
+                    em.get(k) == clean[k] for k in ("subject", "original", "thread_id", "in_reply_to", "references",
+                                                    "reply_target", "via_list")
+                    if k in clean) and normalise_body(em.get("body")) == normalise_body(clean["body"]):  # fmt: skip
+                return existing  # already prepared for exactly this
+        return self.approvals.propose(action, clean, acc.id, conversation_id, facts={"draft_message_id": dm.get("id")})
+
+    def proposal(self, out: ApprovalOut) -> SendProposal:
+        m = out.payload.get("message") or {}
+        return SendProposal(**out.model_dump(), draft_id=str(m.get("draft_id") or ""), original=m.get("original"),
+                            recipients={k: list(m.get(k) or []) for k in ("to", "cc", "bcc")},
+                            approval_required=out.status == "pending")  # fmt: skip
+
+
 def _one_line(v: str | None) -> str:
     return " ".join(str(v or "").split())
+
+
+def _origin_digest(original: dict[str, Any]) -> str:
+    """Identity of an original (ids, Message-ID, sender, subject, date) as a hash: kept in the audit
+    log so a later proposal can tell the original changed, without storing any of it."""
+    return P.body_digest(P.canonical({k: original.get(k) for k in
+                                      ("gmail_id", "thread_id", "message_id", "sender", "subject", "date")}).decode())
